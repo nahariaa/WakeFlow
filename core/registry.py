@@ -39,10 +39,21 @@ class ActionRegistry:
             return self._actions.get(action_id)
 
     def list_actions(self) -> list[TaskAction]:
+        category_rank = {
+            "window automation": 0,
+            "codex cli": 1,
+            "cli & scripts": 2,
+            "plugins": 3,
+        }
         with self._lock:
             return sorted(
                 self._actions.values(),
-                key=lambda a: (a.category.lower(), a.display_name.lower()),
+                key=lambda a: (
+                    category_rank.get(a.category.lower(), 10),
+                    a.category.lower(),
+                    a.sort_order,
+                    a.display_name.lower(),
+                ),
             )
 
 

@@ -1,4 +1,4 @@
-"""Main WakeFlow desktop application window (pure stdlib tkinter/ttk)."""
+"""Main WakeFlow desktop application window (pure stdlib tkinter/ttk, DPI-aware)."""
 
 from __future__ import annotations
 
@@ -9,15 +9,16 @@ import queue
 import subprocess
 import sys
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import font as tkfont, messagebox, ttk
 from typing import Optional
 
 from core.interfaces import InputController, KeepAwakeService, TaskAction, TaskStore
 from core.logging_setup import MemoryLogHandler
-from core.models import RetryPolicy, ScheduledTask, TargetWindowMatcher, WindowInfo
+from core.models import RetryPolicy, ScheduledTask, TargetWindowMatcher, TaskStatus, WindowInfo
 from core.plugin_loader import PluginLoader
 from core.registry import ActionRegistry, CompositeWindowProvider
 from core.scheduler import SchedulerService
+from platform_win.win32_defs import get_dpi_scale
 from ui.param_form import ActionParamForm
 
 
@@ -27,6 +28,15 @@ def _default_schedule_time_str() -> str:
     if target <= datetime.now():
         target += timedelta(days=1)
     return target.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _fixed_ttk_map(style: ttk.Style, widget_style: str, option: str) -> list[tuple[str, ...]]:
+    """Workaround for Tk 8.6.9+ vista theme ignoring Treeview tag foreground/background colors."""
+    return [
+        entry
+        for entry in style.map(widget_style, query_opt=option)
+        if entry[:2] != ("!disabled", "!selected")
+    ]
 
 
 class WakeFlowApp:
@@ -46,6 +56,7 @@ class WakeFlowApp:
         mem_log: MemoryLogHandler,
         log_dir: Path,
         is_windows: bool,
+        dpi_scale_override: Optional[float] = None,
     ) -> None:
         self.root = root
         self.store = store
@@ -67,6 +78,14 @@ class WakeFlowApp:
         self._task_queue: queue.Queue[list[ScheduledTask]] = queue.Queue()
         self._last_log_version = -1
 
+        self.root.update_idletasks()
+        if dpi_scale_override is not None:
+            self._dpi_scale = max(1.0, float(dpi_scale_override))
+        else:
+            win_scale = get_dpi_scale(self.root.winfo_id())
+            tk_scale = max(1.0, float(self.root.winfo_fpixels("1i")) / 96.0)
+            self._dpi_scale = max(win_scale, tk_scale)
+
         settings = self.store.load_settings()
         self._system_awake_var = tk.BooleanVar(value=bool(settings.get("system_awake", True)))
         self._display_awake_var = tk.BooleanVar(value=bool(settings.get("display_awake", False)))
@@ -81,10 +100,15 @@ class WakeFlowApp:
         self._max_attempts_var = tk.StringVar(value="1")
         self._retry_delay_var = tk.StringVar(value="600")
         self._retry_pattern_var = tk.StringVar(value="")
+        self._retry_hint_var = tk.StringVar(value="")
         self._fallback_match_var = tk.BooleanVar(value=True)
         self._next_run_var = tk.StringVar(value="Next task: none scheduled")
         self._awake_badge_var = tk.StringVar(value="")
 
+        self._max_attempts_var.trace_add("write", lambda *_: self._update_retry_hint())
+        self._retry_pattern_var.trace_add("write", lambda *_: self._update_retry_hint())
+
+        self._init_fonts_and_style()
         self._configure_window()
         self._build_ui()
 
@@ -96,30 +120,62 @@ class WakeFlowApp:
         self._refresh_actions_dropdown()
         self.refresh_windows()
         self._render_tasks(self.scheduler.list_tasks())
+        self._update_retry_hint()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.root.after(250, self._poll_ui)
+        self._poll_after_id: Optional[str] = self.root.after(250, self._poll_ui)
 
-    def _configure_window(self) -> None:
-        self.root.title("WakeFlow — Keep Awake & Extendable Window Scheduler")
-        self.root.geometry("1160x760")
-        self.root.minsize(960, 620)
+    def _px(self, value: int) -> int:
+        return max(1, int(round(value * self._dpi_scale)))
+
+    def _init_fonts_and_style(self) -> None:
+        default_family = tkfont.nametofont("TkDefaultFont").cget("family")
+        ui_family = "Segoe UI" if self.is_windows else default_family
+        mono_family = "Consolas" if self.is_windows else "DejaVu Sans Mono"
+
+        self._body_font = tkfont.Font(root=self.root, family=ui_family, size=9)
+        self._bold_font = tkfont.Font(root=self.root, family=ui_family, size=9, weight="bold")
+        self._hint_font = tkfont.Font(root=self.root, family=ui_family, size=8)
+        self._mono_font = tkfont.Font(root=self.root, family=mono_family, size=9)
+
+        # Compute Treeview rowheight from real rendered font metrics so rows never clip or overlap at high DPI.
+        linespace = int(self._body_font.metrics("linespace"))
+        self.tree_rowheight = max(linespace + self._px(12), self._px(28))
+
         style = ttk.Style(self.root)
         for theme in ("vista", "xpnative", "clam"):
             if theme in style.theme_names():
                 style.theme_use(theme)
                 break
-        style.configure("Primary.TButton", font=("Segoe UI", 9, "bold"), padding=(12, 6))
-        style.configure("Header.TLabel", font=("Segoe UI", 11, "bold"))
-        style.configure("BadgeOn.TLabel", foreground="#0a7a2f", font=("Segoe UI", 9, "bold"))
-        style.configure("BadgeOff.TLabel", foreground="#7a4b00", font=("Segoe UI", 9, "bold"))
+
+        style.configure(".", font=self._body_font)
+        style.configure("Primary.TButton", font=self._bold_font, padding=(self._px(12), self._px(6)))
+        style.configure("Header.TLabel", font=self._bold_font)
+        style.configure("BadgeOn.TLabel", foreground="#0a7a2f", font=self._bold_font)
+        style.configure("BadgeOff.TLabel", foreground="#7a4b00", font=self._bold_font)
+        style.configure("Treeview", font=self._body_font, rowheight=self.tree_rowheight)
+        style.configure("Treeview.Heading", font=self._bold_font, padding=(self._px(6), self._px(5)))
+        style.map(
+            "Treeview",
+            foreground=_fixed_ttk_map(style, "Treeview", "foreground"),
+            background=_fixed_ttk_map(style, "Treeview", "background"),
+        )
+
+    def _configure_window(self) -> None:
+        self.root.title("WakeFlow — Keep Awake & Extendable Window Scheduler")
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        target_w = min(self._px(1260), max(900, screen_w - 40))
+        target_h = min(self._px(800), max(600, screen_h - 80))
+        self.root.geometry(f"{target_w}x{target_h}")
+        self.root.minsize(min(self._px(960), screen_w - 40), min(self._px(600), screen_h - 80))
 
     def _build_ui(self) -> None:
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(2, weight=1)
 
         # Row 0: Keep-awake control bar
-        top = ttk.Frame(self.root, padding=(12, 10, 12, 6))
+        top = ttk.Frame(self.root, padding=(self._px(12), self._px(10), self._px(12), self._px(6)))
         top.grid(row=0, column=0, sticky="ew")
         top.columnconfigure(4, weight=1)
 
@@ -128,65 +184,76 @@ class WakeFlowApp:
             text="Keep System Awake (prevent sleep)",
             variable=self._system_awake_var,
             command=self._apply_keep_awake,
-        ).grid(row=0, column=0, padx=(0, 14))
+        ).grid(row=0, column=0, padx=(0, self._px(14)))
 
         ttk.Checkbutton(
             top,
             text="Keep Display On",
             variable=self._display_awake_var,
             command=self._apply_keep_awake,
-        ).grid(row=0, column=1, padx=(0, 16))
+        ).grid(row=0, column=1, padx=(0, self._px(16)))
 
         self._awake_badge = ttk.Label(top, textvariable=self._awake_badge_var, style="BadgeOn.TLabel")
-        self._awake_badge.grid(row=0, column=2, padx=(0, 16))
+        self._awake_badge.grid(row=0, column=2, padx=(0, self._px(16)))
 
-        ttk.Label(top, textvariable=self._next_run_var, foreground="#333333").grid(row=0, column=4, sticky="e", padx=(0, 14))
+        ttk.Label(top, textvariable=self._next_run_var, foreground="#333333").grid(
+            row=0, column=4, sticky="e", padx=(0, self._px(14))
+        )
         ttk.Button(top, text="Reload Plugins", command=self._reload_plugins).grid(row=0, column=5)
 
-        # Row 1: Honest Windows reliability banner
+        # Row 1: Honest Windows reliability banner with responsive wraplength
         mode_note = (
             "Tip: Plug into AC power & keep laptop lid open. Windows lock screen (Win+L) blocks typing into windows — "
-            "for Codex CLI/scripts, prefer 'Run Command / CLI' (works even while locked)."
+            "for Codex CLI overnight use '[Codex CLI] Resume Codex Session' (exec_resume_headless) or 'Run Command / CLI' "
+            "(headless_captured), and use 'new_terminal_window' for interactive TUIs like 'codex resume'."
             if self.is_windows
             else "Dev/Preview Mode (non-Windows): Using mock windows & mock input controller. Win32 APIs activate automatically on Windows."
         )
-        banner = tk.Label(
+        self._banner = tk.Label(
             self.root,
             text=mode_note,
             bg="#fff8e1" if self.is_windows else "#e8f2ff",
             fg="#4a3b00" if self.is_windows else "#0d3b66",
             anchor="w",
-            padx=12,
-            pady=6,
-            font=("Segoe UI", 8),
+            justify="left",
+            padx=self._px(12),
+            pady=self._px(6),
+            font=self._hint_font,
         )
-        banner.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 6))
+        self._banner.grid(row=1, column=0, sticky="ew", padx=self._px(12), pady=(0, self._px(6)))
+        self._banner.bind(
+            "<Configure>",
+            lambda e: self._banner.configure(wraplength=max(self._px(300), e.width - self._px(24))),
+        )
 
         # Row 2: Main notebook tabs
         self.notebook = ttk.Notebook(self.root)
-        self.notebook.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 10))
+        self.notebook.grid(row=2, column=0, sticky="nsew", padx=self._px(12), pady=(0, self._px(10)))
 
         self._build_windows_and_schedule_tab()
         self._build_tasks_tab()
         self._build_logs_tab()
 
     def _build_windows_and_schedule_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=8)
+        tab = ttk.Frame(self.notebook, padding=self._px(8))
         self.notebook.add(tab, text="  1. Windows & Schedule  ")
-        tab.columnconfigure(0, weight=5)
-        tab.columnconfigure(1, weight=6)
+        tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
 
+        # Draggable split pane so users can resize Open Windows vs Schedule Task freely.
+        paned = ttk.PanedWindow(tab, orient="horizontal")
+        paned.grid(row=0, column=0, sticky="nsew")
+
         # Left pane: open windows picker
-        left = ttk.LabelFrame(tab, text="Open Windows (select a target)", padding=8)
-        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left = ttk.LabelFrame(paned, text="Open Windows (select a target)", padding=self._px(8))
         left.columnconfigure(0, weight=1)
         left.rowconfigure(1, weight=1)
+        paned.add(left, weight=5)
 
         bar = ttk.Frame(left)
-        bar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+        bar.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, self._px(6)))
         bar.columnconfigure(1, weight=1)
-        ttk.Label(bar, text="Filter:").grid(row=0, column=0, padx=(0, 6))
+        ttk.Label(bar, text="Filter:").grid(row=0, column=0, padx=(0, self._px(6)))
         flt = ttk.Entry(bar, textvariable=self._filter_var)
         flt.grid(row=0, column=1, sticky="ew")
         self._filter_var.trace_add("write", lambda *_: self._populate_window_tree())
@@ -195,129 +262,209 @@ class WakeFlowApp:
             text="Hidden",
             variable=self._include_hidden_var,
             command=self.refresh_windows,
-        ).grid(row=0, column=2, padx=(8, 4))
-        ttk.Button(bar, text="Refresh", width=8, command=self.refresh_windows).grid(row=0, column=3)
+        ).grid(row=0, column=2, padx=(self._px(8), self._px(4)))
+        ttk.Button(bar, text="Refresh", width=9, command=self.refresh_windows).grid(row=0, column=3)
 
         cols = ("process", "title", "pid", "state")
         self.win_tree = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
-        self.win_tree.heading("process", text="App / Process")
-        self.win_tree.heading("title", text="Window Title")
-        self.win_tree.heading("pid", text="PID")
-        self.win_tree.heading("state", text="State")
-        self.win_tree.column("process", width=130, stretch=False)
-        self.win_tree.column("title", width=260, stretch=True)
-        self.win_tree.column("pid", width=55, stretch=False, anchor="e")
-        self.win_tree.column("state", width=70, stretch=False, anchor="center")
+        self.win_tree.heading("process", text="App / Process", anchor="w")
+        self.win_tree.heading("title", text="Window Title", anchor="w")
+        self.win_tree.heading("pid", text="PID", anchor="center")
+        self.win_tree.heading("state", text="State", anchor="center")
+        self.win_tree.column("process", width=self._px(165), minwidth=self._px(110), stretch=False, anchor="w")
+        self.win_tree.column("title", width=self._px(260), minwidth=self._px(180), stretch=True, anchor="w")
+        self.win_tree.column("pid", width=self._px(70), minwidth=self._px(55), stretch=False, anchor="center")
+        self.win_tree.column("state", width=self._px(70), minwidth=self._px(55), stretch=False, anchor="center")
+
+        self.win_tree.tag_configure("odd", background="#f7f9fc")
+        self.win_tree.tag_configure("even", background="#ffffff")
 
         yscroll = ttk.Scrollbar(left, orient="vertical", command=self.win_tree.yview)
-        self.win_tree.configure(yscrollcommand=yscroll.set)
+        xscroll = ttk.Scrollbar(left, orient="horizontal", command=self.win_tree.xview)
+        self.win_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
         self.win_tree.grid(row=1, column=0, sticky="nsew")
         yscroll.grid(row=1, column=1, sticky="ns")
+        xscroll.grid(row=2, column=0, sticky="ew")
         self.win_tree.bind("<<TreeviewSelect>>", self._on_window_selected)
 
         win_footer = ttk.Frame(left)
-        win_footer.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        win_footer.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(self._px(6), 0))
         win_footer.columnconfigure(0, weight=1)
         self._win_detail_lbl = ttk.Label(
             win_footer,
-            text="Select a window above. (Chrome displays each window's active tab title; add tab plugins in plugins/.)",
+            text="Select a window above. (Chrome lists each window's active tab title; add tab plugins in plugins/.)",
             foreground="#555555",
-            font=("Segoe UI", 8),
-            wraplength=390,
+            font=self._hint_font,
+            wraplength=self._px(420),
+            justify="left",
         )
-        self._win_detail_lbl.grid(row=0, column=0, sticky="w")
-        ttk.Button(win_footer, text="Focus Now", command=self._focus_selected_window).grid(row=0, column=1, padx=(6, 0))
+        self._win_detail_lbl.grid(row=0, column=0, sticky="ew")
+        win_footer.bind(
+            "<Configure>",
+            lambda e: self._win_detail_lbl.configure(wraplength=max(self._px(200), e.width - self._px(110))),
+        )
+        ttk.Button(win_footer, text="Focus Now", command=self._focus_selected_window).grid(
+            row=0, column=1, padx=(self._px(8), 0)
+        )
 
         # Right pane: scrollable task builder
-        right_outer = ttk.LabelFrame(tab, text="Schedule Task", padding=4)
-        right_outer.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right_outer = ttk.LabelFrame(paned, text="Schedule Task", padding=self._px(4))
         right_outer.columnconfigure(0, weight=1)
         right_outer.rowconfigure(0, weight=1)
+        paned.add(right_outer, weight=6)
 
-        canvas = tk.Canvas(right_outer, highlightthickness=0)
+        canvas = tk.Canvas(right_outer, highlightthickness=0, borderwidth=0)
         vscroll = ttk.Scrollbar(right_outer, orient="vertical", command=canvas.yview)
-        form = ttk.Frame(canvas, padding=8)
+        form = ttk.Frame(canvas, padding=self._px(10))
         form.columnconfigure(1, weight=1)
 
         form_window = canvas.create_window((0, 0), window=form, anchor="nw")
-        form.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(form_window, width=e.width))
+        form.bind("<Configure>", lambda _e: self._on_form_configure(canvas))
+        canvas.bind(
+            "<Configure>",
+            lambda e: (canvas.itemconfigure(form_window, width=e.width), self._update_form_wraplength(e.width)),
+        )
         canvas.configure(yscrollcommand=vscroll.set)
         canvas.grid(row=0, column=0, sticky="nsew")
         vscroll.grid(row=0, column=1, sticky="ns")
 
+        # Smooth mousewheel scrolling inside right pane (without hijacking multiline Text boxes).
+        def _on_mousewheel(event: tk.Event) -> None:
+            if isinstance(event.widget, tk.Text):
+                return
+            if getattr(event, "num", None) == 4:
+                canvas.yview_scroll(-1, "units")
+            elif getattr(event, "num", None) == 5:
+                canvas.yview_scroll(1, "units")
+            elif getattr(event, "delta", 0):
+                step = -1 if event.delta > 0 else 1
+                canvas.yview_scroll(step, "units")
+
+        right_outer.bind("<Enter>", lambda _e: self.root.bind_all("<MouseWheel>", _on_mousewheel))
+        right_outer.bind("<Leave>", lambda _e: self.root.unbind_all("<MouseWheel>"))
+        if not self.is_windows:
+            right_outer.bind("<Enter>", lambda _e: (
+                self.root.bind_all("<Button-4>", _on_mousewheel),
+                self.root.bind_all("<Button-5>", _on_mousewheel),
+            ), add="+")
+            right_outer.bind("<Leave>", lambda _e: (
+                self.root.unbind_all("<Button-4>"),
+                self.root.unbind_all("<Button-5>"),
+            ), add="+")
+
         # Task metadata
-        ttk.Label(form, text="Task name").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Entry(form, textvariable=self._task_name_var).grid(row=0, column=1, sticky="ew", pady=4)
+        pad_r = self._px(10)
+        ttk.Label(form, text="Task name").grid(row=0, column=0, sticky="w", padx=(0, pad_r), pady=self._px(4))
+        ttk.Entry(form, textvariable=self._task_name_var).grid(row=0, column=1, sticky="ew", pady=self._px(4))
 
-        ttk.Label(form, text="Target window").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=4)
-        ttk.Label(form, textvariable=self._target_label_var, foreground="#0d3b66", wraplength=380).grid(
-            row=1, column=1, sticky="w", pady=4
+        ttk.Label(form, text="Target window").grid(row=1, column=0, sticky="w", padx=(0, pad_r), pady=self._px(4))
+        self._target_lbl = ttk.Label(
+            form,
+            textvariable=self._target_label_var,
+            foreground="#0d3b66",
+            wraplength=self._px(420),
+            justify="left",
         )
+        self._target_lbl.grid(row=1, column=1, sticky="ew", pady=self._px(4))
 
-        ttk.Label(form, text="Action").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=4)
+        ttk.Label(form, text="Action").grid(row=2, column=0, sticky="w", padx=(0, pad_r), pady=self._px(4))
         self._action_combo = ttk.Combobox(form, textvariable=self._action_label_var, state="readonly")
-        self._action_combo.grid(row=2, column=1, sticky="ew", pady=4)
+        self._action_combo.grid(row=2, column=1, sticky="ew", pady=self._px(4))
         self._action_combo.bind("<<ComboboxSelected>>", self._on_action_changed)
 
-        self._action_desc_lbl = ttk.Label(form, text="", foreground="#555555", font=("Segoe UI", 8), wraplength=390)
-        self._action_desc_lbl.grid(row=3, column=1, sticky="w", pady=(0, 6))
+        self._action_desc_lbl = ttk.Label(
+            form,
+            text="",
+            foreground="#555555",
+            font=self._hint_font,
+            wraplength=self._px(420),
+            justify="left",
+        )
+        self._action_desc_lbl.grid(row=3, column=1, sticky="ew", pady=(0, self._px(6)))
 
-        ttk.Separator(form, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=6)
+        ttk.Separator(form, orient="horizontal").grid(row=4, column=0, columnspan=2, sticky="ew", pady=self._px(6))
 
-        self._param_form = ActionParamForm(form)
+        self._param_form = ActionParamForm(
+            form,
+            dpi_scale=self._dpi_scale,
+            body_font=self._body_font,
+            hint_font=self._hint_font,
+            mono_font=self._mono_font,
+        )
         self._param_form.grid(row=5, column=0, columnspan=2, sticky="ew")
 
-        ttk.Separator(form, orient="horizontal").grid(row=6, column=0, columnspan=2, sticky="ew", pady=8)
+        ttk.Separator(form, orient="horizontal").grid(row=6, column=0, columnspan=2, sticky="ew", pady=self._px(8))
 
         # Schedule timing
-        sched_box = ttk.LabelFrame(form, text="When to run", padding=8)
-        sched_box.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        sched_box = ttk.LabelFrame(form, text="When to run", padding=self._px(8))
+        sched_box.grid(row=7, column=0, columnspan=2, sticky="ew", pady=(0, self._px(8)))
         sched_box.columnconfigure(1, weight=1)
 
         ttk.Radiobutton(
             sched_box, text="Exact local time (YYYY-MM-DD HH:MM:SS)", variable=self._schedule_mode_var, value="exact"
-        ).grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
-        ttk.Entry(sched_box, textvariable=self._exact_time_var, width=22).grid(row=0, column=1, sticky="w", pady=2)
+        ).grid(row=0, column=0, sticky="w", padx=(0, self._px(8)), pady=self._px(2))
+        time_row = ttk.Frame(sched_box)
+        time_row.grid(row=0, column=1, sticky="w", pady=self._px(2))
+        ttk.Entry(time_row, textvariable=self._exact_time_var, width=22).pack(side="left")
+        ttk.Button(time_row, text="+1m", width=5, command=lambda: self._set_preset_minutes(1)).pack(
+            side="left", padx=(self._px(6), 0)
+        )
+        ttk.Button(time_row, text="+5m", width=5, command=lambda: self._set_preset_minutes(5)).pack(
+            side="left", padx=(self._px(4), 0)
+        )
+        ttk.Button(time_row, text="04:20", width=6, command=self._set_preset_0420).pack(
+            side="left", padx=(self._px(4), 0)
+        )
 
         ttk.Radiobutton(sched_box, text="Delay from now (minutes)", variable=self._schedule_mode_var, value="delay").grid(
-            row=1, column=0, sticky="w", padx=(0, 8), pady=2
+            row=1, column=0, sticky="w", padx=(0, self._px(8)), pady=self._px(2)
         )
-        ttk.Entry(sched_box, textvariable=self._delay_minutes_var, width=10).grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Entry(sched_box, textvariable=self._delay_minutes_var, width=10).grid(
+            row=1, column=1, sticky="w", pady=self._px(2)
+        )
 
         # Retry & resilience
-        retry_box = ttk.LabelFrame(form, text="Reliability & Retry", padding=8)
-        retry_box.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, 8))
+        retry_box = ttk.LabelFrame(form, text="Reliability & Retry", padding=self._px(8))
+        retry_box.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(0, self._px(8)))
         retry_box.columnconfigure(1, weight=1)
 
-        ttk.Label(retry_box, text="Max attempts").grid(row=0, column=0, sticky="w", padx=(0, 8), pady=2)
+        ttk.Label(retry_box, text="Max attempts").grid(row=0, column=0, sticky="w", padx=(0, self._px(8)), pady=self._px(2))
         ttk.Spinbox(retry_box, from_=1, to=20, textvariable=self._max_attempts_var, width=8).grid(
-            row=0, column=1, sticky="w", pady=2
+            row=0, column=1, sticky="w", pady=self._px(2)
         )
 
-        ttk.Label(retry_box, text="Retry delay (seconds)").grid(row=1, column=0, sticky="w", padx=(0, 8), pady=2)
-        ttk.Entry(retry_box, textvariable=self._retry_delay_var, width=10).grid(row=1, column=1, sticky="w", pady=2)
+        ttk.Label(retry_box, text="Retry delay (seconds)").grid(
+            row=1, column=0, sticky="w", padx=(0, self._px(8)), pady=self._px(2)
+        )
+        ttk.Entry(retry_box, textvariable=self._retry_delay_var, width=10).grid(
+            row=1, column=1, sticky="w", pady=self._px(2)
+        )
 
-        ttk.Label(retry_box, text="Retry regex (optional)").grid(row=2, column=0, sticky="w", padx=(0, 8), pady=2)
-        ttk.Entry(retry_box, textvariable=self._retry_pattern_var).grid(row=2, column=1, sticky="ew", pady=2)
-        ttk.Label(
+        ttk.Label(retry_box, text="Retry regex (optional)").grid(
+            row=2, column=0, sticky="w", padx=(0, self._px(8)), pady=self._px(2)
+        )
+        ttk.Entry(retry_box, textvariable=self._retry_pattern_var).grid(row=2, column=1, sticky="ew", pady=self._px(2))
+        self._retry_hint_lbl = ttk.Label(
             retry_box,
-            text="Example: usage limit|rate limit|429|try again later|timed out",
+            textvariable=self._retry_hint_var,
             foreground="#666666",
-            font=("Segoe UI", 8),
-        ).grid(row=3, column=1, sticky="w")
+            font=self._hint_font,
+            wraplength=self._px(420),
+            justify="left",
+        )
+        self._retry_hint_lbl.grid(row=3, column=1, sticky="ew")
 
         ttk.Checkbutton(
             retry_box,
-            text="If window handle changes, fall back to matching Process + Title",
+            text="If window handle changes, fall back only when Process AND Title match",
             variable=self._fallback_match_var,
-        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=4, column=0, columnspan=2, sticky="w", pady=(self._px(6), 0))
 
         # Action buttons
         btn_row = ttk.Frame(form)
-        btn_row.grid(row=9, column=0, columnspan=2, sticky="e", pady=(8, 4))
+        btn_row.grid(row=9, column=0, columnspan=2, sticky="e", pady=(self._px(8), self._px(4)))
         ttk.Button(btn_row, text="Test in 5s", command=lambda: self._create_task(test_delay_seconds=5)).pack(
-            side="left", padx=(0, 8)
+            side="left", padx=(0, self._px(8))
         )
         ttk.Button(
             btn_row,
@@ -326,8 +473,46 @@ class WakeFlowApp:
             command=lambda: self._create_task(test_delay_seconds=None),
         ).pack(side="left")
 
+    def _on_form_configure(self, canvas: tk.Canvas) -> None:
+        bbox = canvas.bbox("all")
+        if bbox:
+            canvas.configure(scrollregion=bbox)
+
+    def _update_form_wraplength(self, canvas_width: int) -> None:
+        # Reserve space for the label column and scrollbar padding.
+        wrap = max(self._px(220), canvas_width - self._px(205))
+        self._action_desc_lbl.configure(wraplength=wrap)
+        self._target_lbl.configure(wraplength=wrap)
+        self._retry_hint_lbl.configure(wraplength=wrap)
+        self._param_form.update_wraplength(wrap)
+
+    def _set_preset_minutes(self, minutes: int) -> None:
+        self._schedule_mode_var.set("exact")
+        self._exact_time_var.set((datetime.now() + timedelta(minutes=minutes)).strftime("%Y-%m-%d %H:%M:%S"))
+
+    def _set_preset_0420(self) -> None:
+        self._schedule_mode_var.set("exact")
+        self._exact_time_var.set(_default_schedule_time_str())
+
+    def _update_retry_hint(self) -> None:
+        pattern = self._retry_pattern_var.get().strip()
+        try:
+            attempts = int(self._max_attempts_var.get().strip() or "1")
+        except ValueError:
+            attempts = 1
+        if pattern and attempts <= 1:
+            self._retry_hint_var.set(
+                "Note: Retries are disabled while Max attempts = 1. Set Max attempts to 4 to retry on rate limits."
+            )
+            if hasattr(self, "_retry_hint_lbl"):
+                self._retry_hint_lbl.configure(foreground="#9a4b00")
+        else:
+            self._retry_hint_var.set("Example: usage limit|rate limit|429|try again later|timed out")
+            if hasattr(self, "_retry_hint_lbl"):
+                self._retry_hint_lbl.configure(foreground="#666666")
+
     def _build_tasks_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=8)
+        tab = ttk.Frame(self.notebook, padding=self._px(8))
         self.notebook.add(tab, text="  2. Scheduled Tasks  ")
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
@@ -335,38 +520,59 @@ class WakeFlowApp:
         cols = ("status", "name", "action", "target", "next_run", "attempts", "message")
         self.task_tree = ttk.Treeview(tab, columns=cols, show="headings", selectmode="browse")
         headings = [
-            ("status", "Status", 90),
-            ("name", "Name", 170),
-            ("action", "Action", 170),
-            ("target", "Target Window", 180),
-            ("next_run", "Next Run", 140),
-            ("attempts", "Tries", 55),
-            ("message", "Last Result / Status", 300),
+            ("status", "Status", 105, "center", False),
+            ("name", "Name", 180, "w", False),
+            ("action", "Action", 200, "w", False),
+            ("target", "Target Window", 200, "w", False),
+            ("next_run", "Next Run", 155, "center", False),
+            ("attempts", "Tries", 65, "center", False),
+            ("message", "Last Result / Status", 340, "w", True),
         ]
-        for col_id, label, width in headings:
-            self.task_tree.heading(col_id, text=label)
-            self.task_tree.column(col_id, width=width, stretch=(col_id == "message"))
+        for col_id, label, width, anchor, stretch in headings:
+            self.task_tree.heading(col_id, text=label, anchor=anchor)
+            self.task_tree.column(
+                col_id,
+                width=self._px(width),
+                minwidth=self._px(min(width, 90)),
+                anchor=anchor,
+                stretch=stretch,
+            )
 
-        scroll = ttk.Scrollbar(tab, orient="vertical", command=self.task_tree.yview)
-        self.task_tree.configure(yscrollcommand=scroll.set)
+        self.task_tree.tag_configure(TaskStatus.SUCCEEDED.value, foreground="#0a7a2f")
+        self.task_tree.tag_configure(TaskStatus.FAILED.value, foreground="#b42318")
+        self.task_tree.tag_configure(TaskStatus.RETRYING.value, foreground="#9a4b00")
+        self.task_tree.tag_configure(TaskStatus.MISSED.value, foreground="#9a4b00")
+        self.task_tree.tag_configure(TaskStatus.RUNNING.value, foreground="#175cd3")
+        self.task_tree.tag_configure(TaskStatus.CANCELLED.value, foreground="#667085")
+
+        yscroll = ttk.Scrollbar(tab, orient="vertical", command=self.task_tree.yview)
+        xscroll = ttk.Scrollbar(tab, orient="horizontal", command=self.task_tree.xview)
+        self.task_tree.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
         self.task_tree.grid(row=0, column=0, sticky="nsew")
-        scroll.grid(row=0, column=1, sticky="ns")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
         self.task_tree.bind("<Double-1>", self._show_task_details)
 
         bar = ttk.Frame(tab)
-        bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
-        ttk.Button(bar, text="Run Now", command=lambda: self._run_selected_task(0)).pack(side="left", padx=(0, 6))
-        ttk.Button(bar, text="Test in 5s", command=lambda: self._run_selected_task(5)).pack(side="left", padx=(0, 6))
-        ttk.Button(bar, text="Cancel Task", command=self._cancel_selected_task).pack(side="left", padx=(0, 6))
+        bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self._px(8), 0))
+        ttk.Button(bar, text="Run Now", command=lambda: self._run_selected_task(0)).pack(
+            side="left", padx=(0, self._px(6))
+        )
+        ttk.Button(bar, text="Test in 5s", command=lambda: self._run_selected_task(5)).pack(
+            side="left", padx=(0, self._px(6))
+        )
+        ttk.Button(bar, text="Cancel Task", command=self._cancel_selected_task).pack(
+            side="left", padx=(0, self._px(6))
+        )
         ttk.Button(bar, text="Delete Task", command=self._delete_selected_task).pack(side="left")
 
     def _build_logs_tab(self) -> None:
-        tab = ttk.Frame(self.notebook, padding=8)
+        tab = ttk.Frame(self.notebook, padding=self._px(8))
         self.notebook.add(tab, text="  3. Live Logs  ")
         tab.columnconfigure(0, weight=1)
         tab.rowconfigure(0, weight=1)
 
-        self._log_text = tk.Text(tab, wrap="none", font=("Consolas", 9), state="disabled")
+        self._log_text = tk.Text(tab, wrap="none", font=self._mono_font, state="disabled")
         yscroll = ttk.Scrollbar(tab, orient="vertical", command=self._log_text.yview)
         xscroll = ttk.Scrollbar(tab, orient="horizontal", command=self._log_text.xview)
         self._log_text.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
@@ -375,9 +581,9 @@ class WakeFlowApp:
         xscroll.grid(row=1, column=0, sticky="ew")
 
         bar = ttk.Frame(tab)
-        bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(self._px(8), 0))
         ttk.Label(bar, text=f"Log file: {self.log_dir / 'wakeflow.log'}", foreground="#555555").pack(side="left")
-        ttk.Button(bar, text="Clear View", command=self.mem_log.clear).pack(side="right", padx=(6, 0))
+        ttk.Button(bar, text="Clear View", command=self.mem_log.clear).pack(side="right", padx=(self._px(6), 0))
         ttk.Button(bar, text="Open Logs Folder", command=self._open_logs_folder).pack(side="right")
 
     def _apply_keep_awake(self) -> None:
@@ -425,17 +631,28 @@ class WakeFlowApp:
         self._action_desc_lbl.configure(text=action.description)
         self._param_form.render(action.parameters())
         self._update_target_label()
-        if action.action_id == "run_command" and not self._retry_pattern_var.get():
+        if action.action_id in ("run_command", "plugin_codex_resume") and not self._retry_pattern_var.get():
             self._retry_pattern_var.set("usage limit|rate limit|429|try again later|timed out")
 
     def _update_target_label(self) -> None:
         action = self._current_action()
-        if self._selected_window is not None:
+        if action is not None and not action.requires_window:
+            if action.target_hint:
+                if self._selected_window is not None:
+                    self._target_label_var.set(f"{self._selected_window.display_label}  ({action.target_hint})")
+                    self._target_lbl.configure(foreground="#0d3b66")
+                else:
+                    self._target_label_var.set(action.target_hint)
+                    self._target_lbl.configure(foreground="#555555")
+            else:
+                self._target_label_var.set("(Not used — runs as its own process/window, not in the selected window)")
+                self._target_lbl.configure(foreground="#9a4b00")
+        elif self._selected_window is not None:
             self._target_label_var.set(self._selected_window.display_label)
-        elif action is not None and not action.requires_window:
-            self._target_label_var.set("(Not required for this action — runs headlessly)")
+            self._target_lbl.configure(foreground="#0d3b66")
         else:
             self._target_label_var.set("None selected — pick a window on the left")
+            self._target_lbl.configure(foreground="#9a4b00")
 
     def refresh_windows(self) -> None:
         self._windows_cache = self.window_provider.list_windows(include_hidden=self._include_hidden_var.get())
@@ -448,13 +665,21 @@ class WakeFlowApp:
             self.win_tree.delete(iid)
         self._window_by_iid.clear()
 
+        row_idx = 0
         for win in self._windows_cache:
             hay = f"{win.process_name} {win.title} {win.class_name}".lower()
             if query and query not in hay:
                 continue
             state = "Min" if win.is_minimized else "Open"
-            iid = self.win_tree.insert("", "end", values=(win.process_name, win.title, win.process_id, state))
+            tag = "odd" if row_idx % 2 else "even"
+            iid = self.win_tree.insert(
+                "",
+                "end",
+                values=(win.process_name, win.title, win.process_id, state),
+                tags=(tag,),
+            )
             self._window_by_iid[iid] = win
+            row_idx += 1
             if selected_handle and win.handle == selected_handle:
                 self.win_tree.selection_set(iid)
 
@@ -468,7 +693,7 @@ class WakeFlowApp:
         self._selected_window = win
         self._update_target_label()
         self._win_detail_lbl.configure(
-            text=f"HWND: 0x{win.handle:X} | Class: {win.class_name or 'n/a'} | Provider: {win.provider}"
+            text=f"HWND: 0x{win.handle:X}  |  Class: {win.class_name or 'n/a'}  |  Provider: {win.provider}"
         )
 
     def _focus_selected_window(self) -> None:
@@ -502,7 +727,7 @@ class WakeFlowApp:
                 run_dt = datetime.fromisoformat(raw_time)
 
             matcher = None
-            if self._selected_window is not None and action.requires_window:
+            if self._selected_window is not None and (action.requires_window or action.target_hint):
                 matcher = TargetWindowMatcher(
                     handle=self._selected_window.handle,
                     process_name=self._selected_window.process_name,
@@ -570,6 +795,7 @@ class WakeFlowApp:
                     f"{task.attempts}/{task.retry.max_attempts}",
                     task.last_message,
                 ),
+                tags=(task.status.value,),
             )
         if selected_id and self.task_tree.exists(selected_id):
             self.task_tree.selection_set(selected_id)
@@ -650,7 +876,7 @@ class WakeFlowApp:
                 self._log_text.see("end")
             self._log_text.configure(state="disabled")
 
-        self.root.after(250, self._poll_ui)
+        self._poll_after_id = self.root.after(250, self._poll_ui)
 
     def _on_close(self) -> None:
         if self.scheduler.next_upcoming_task() is not None:
@@ -659,6 +885,12 @@ class WakeFlowApp:
                 "You still have scheduled tasks pending. Closing WakeFlow stops the scheduler and releases keep-awake.\n\nExit anyway?",
             ):
                 return
+        if self._poll_after_id is not None:
+            try:
+                self.root.after_cancel(self._poll_after_id)
+            except tk.TclError:
+                pass
+            self._poll_after_id = None
         self.scheduler.stop()
         self.keep_awake.shutdown()
         self.root.destroy()

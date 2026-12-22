@@ -17,6 +17,7 @@ class SendTextAction(TaskAction):
     )
     requires_window = True
     category = "Window Automation"
+    sort_order = 1
 
     def parameters(self) -> list[ActionParam]:
         return [

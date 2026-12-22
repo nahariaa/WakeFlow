@@ -69,6 +69,7 @@ class WindowProvider(ABC):
         scored: list[tuple[int, WindowInfo]] = []
         for win in windows:
             score = 0
+            title_matched = False
             if target_proc and win.process_name.lower() == target_proc:
                 score += 4
             if target_class and win.class_name.lower() == target_class:
@@ -77,8 +78,13 @@ class WindowProvider(ABC):
                 win_title = win.title.lower()
                 if win_title == target_title:
                     score += 6
+                    title_matched = True
                 elif target_title in win_title or win_title in target_title:
                     score += 3
+                    title_matched = True
+                if not title_matched:
+                    # Never fall back to a different tab/terminal of the same process.
+                    continue
             if score >= 4:
                 scored.append((score, win))
 
@@ -137,7 +143,9 @@ class TaskAction(ABC):
     display_name: str = ""
     description: str = ""
     requires_window: bool = False
+    target_hint: str = ""
     category: str = "General"
+    sort_order: int = 100
 
     def parameters(self) -> list[ActionParam]:
         """Return parameter definitions used for validation and dynamic GUI rendering."""

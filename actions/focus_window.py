@@ -12,6 +12,7 @@ class FocusWindowAction(TaskAction):
     description = "Restores (if minimized) and brings the selected window to the front."
     requires_window = True
     category = "Window Automation"
+    sort_order = 3
 
     def parameters(self) -> list[ActionParam]:
         return [

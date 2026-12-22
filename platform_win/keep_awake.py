@@ -36,7 +36,7 @@ class Win32KeepAwakeService(KeepAwakeService):
         return flags
 
     def _worker(self) -> None:
-        last_flags = None
+        last_flags = ES_CONTINUOUS
         while not self._stop.is_set():
             with self._lock:
                 flags = self._compute_flags()

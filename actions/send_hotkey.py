@@ -15,6 +15,7 @@ class SendHotkeyAction(TaskAction):
     description = "Focuses the selected window and presses a key or shortcut (e.g. enter, ctrl+r, ctrl+c, alt+f4)."
     requires_window = True
     category = "Window Automation"
+    sort_order = 2
 
     def parameters(self) -> list[ActionParam]:
         return [

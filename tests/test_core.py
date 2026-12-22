@@ -1,15 +1,17 @@
-"""Comprehensive unit tests covering models, registries, plugin loader, store, scheduler, actions, and Win32 ABI."""
+"""Comprehensive unit tests covering models, registries, plugin loader, store, scheduler, actions, process utils, and Win32 ABI."""
 
 from __future__ import annotations
 
+import base64
+import ctypes
 from datetime import datetime, timedelta
 from pathlib import Path
-import ctypes
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -31,6 +33,14 @@ from core.models import (
     WindowInfo,
 )
 from core.plugin_loader import PluginLoader
+from core.process_utils import (
+    build_powershell_script,
+    build_shell_argv,
+    encode_powershell_command,
+    is_tty_required_error,
+    launch_in_new_terminal,
+    ps_single_quote,
+)
 from core.registry import ActionRegistry, CompositeWindowProvider
 from core.scheduler import SchedulerService
 from core.store import JsonTaskStore
@@ -44,6 +54,7 @@ from platform_win.win32_defs import (
     parse_hotkey_combo,
 )
 from platform_win.window_provider import MockWindowProvider
+from plugins.codex_resume_plugin import CodexResumeAction, build_codex_command
 
 
 class _FlakyAction(TaskAction):
@@ -91,14 +102,26 @@ class WakeFlowCoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_hotkey_combo("ctrl+nonexistentkey")
 
-    def test_window_fallback_resolution(self) -> None:
+    def test_window_fallback_resolution_requires_title_match(self) -> None:
         provider = MockWindowProvider(
             [
-                WindowInfo(handle=2001, title="Project Alpha - Windows PowerShell", process_id=11, process_name="WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS"),
-                WindowInfo(handle=2002, title="Inbox - Google Chrome", process_id=12, process_name="chrome.exe", class_name="Chrome_WidgetWin_1"),
+                WindowInfo(
+                    handle=2001,
+                    title="Check Figma access | Tushar",
+                    process_id=2440,
+                    process_name="WindowsTerminal.exe",
+                    class_name="CASCADIA_HOSTING_WINDOW_CLASS",
+                ),
+                WindowInfo(
+                    handle=2002,
+                    title="Windows PowerShell",
+                    process_id=2440,
+                    process_name="WindowsTerminal.exe",
+                    class_name="CASCADIA_HOSTING_WINDOW_CLASS",
+                ),
             ]
         )
-        # Old handle 9999 disappeared, should match by process + title substring.
+        # Old handle disappeared; should match the PowerShell window, NOT Figma window.
         matcher = TargetWindowMatcher(
             handle=9999,
             process_name="WindowsTerminal.exe",
@@ -108,11 +131,112 @@ class WakeFlowCoreTests(unittest.TestCase):
         )
         resolved = provider.resolve(matcher)
         self.assertIsNotNone(resolved)
-        self.assertEqual(resolved.handle, 2001)  # type: ignore[union-attr]
+        self.assertEqual(resolved.handle, 2002)  # type: ignore[union-attr]
+
+        # If target title does not exist in any open window, refuse to match another window of same process!
+        missing_title = TargetWindowMatcher(
+            handle=9999,
+            process_name="WindowsTerminal.exe",
+            title_contains="Unique Missing Tab",
+            class_name="CASCADIA_HOSTING_WINDOW_CLASS",
+            allow_fallback_match=True,
+        )
+        self.assertIsNone(provider.resolve(missing_title))
 
         # When fallback disabled, stale handle returns None.
         strict_matcher = TargetWindowMatcher(handle=9999, process_name="WindowsTerminal.exe", allow_fallback_match=False)
         self.assertIsNone(provider.resolve(strict_matcher))
+
+    def test_process_utils_encoding_and_tty_detection(self) -> None:
+        self.assertEqual(ps_single_quote("D:\\O'Brien\\app"), "'D:\\O''Brien\\app'")
+        script = build_powershell_script("codex resume --last 'Continue $now'", working_dir="D:\\My Projects\\App's")
+        encoded = encode_powershell_command(script)
+        decoded = base64.b64decode(encoded).decode("utf-16-le")
+        self.assertIn("Set-Location -LiteralPath 'D:\\My Projects\\App''s'", decoded)
+        self.assertIn("codex resume --last 'Continue $now'", decoded)
+
+        argv = build_shell_argv("codex resume", "powershell", working_dir="D:\\Repo", keep_open=True)
+        self.assertEqual(argv[0], "powershell.exe")
+        self.assertIn("-NoExit", argv)
+        self.assertIn("-EncodedCommand", argv)
+
+        self.assertTrue(is_tty_required_error("Error: stdout is not a terminal"))
+        self.assertFalse(is_tty_required_error("Exit code 1: syntax error"))
+
+    def test_launch_in_new_terminal_does_not_pipe_stdout(self) -> None:
+        fake_proc = MagicMock(pid=9876)
+        with patch("core.process_utils.subprocess.Popen", return_value=fake_proc) as popen_mock:
+            pid = launch_in_new_terminal("codex resume", shell_name="powershell", working_dir="")
+            self.assertEqual(pid, 9876)
+            _, kwargs = popen_mock.call_args
+            self.assertIsNone(kwargs["stdin"])
+            self.assertIsNone(kwargs["stdout"])
+            self.assertIsNone(kwargs["stderr"])
+            self.assertTrue(kwargs["close_fds"])
+
+    def test_run_command_tty_error_gives_actionable_hint(self) -> None:
+        ctx = ExecutionContext(MockWindowProvider(), MockInputController(locked=True), MockKeepAwakeService(), logger=self._null_logger())
+        action = RunCommandAction()
+        task = ScheduledTask(
+            name="Interactive TUI fail",
+            action_id="run_command",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            params={"command": "echo 'Error: stdout is not a terminal' && exit 1", "shell": "sh", "execution_mode": "headless_captured"},
+        )
+        res = action.execute(task, ctx)
+        self.assertFalse(res.success)
+        self.assertIn("new_terminal_window", res.message)
+        self.assertIn("codex exec resume", res.message)
+
+    def test_run_command_new_terminal_mode(self) -> None:
+        ctx = ExecutionContext(MockWindowProvider(), MockInputController(), MockKeepAwakeService(), logger=self._null_logger())
+        action = RunCommandAction()
+        task = ScheduledTask(
+            name="Launch TTY",
+            action_id="run_command",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            params={"command": "codex resume", "shell": "powershell", "execution_mode": "new_terminal_window"},
+        )
+        with patch("actions.run_command.launch_in_new_terminal", return_value=4321) as mock_launch:
+            res = action.execute(task, ctx)
+            self.assertTrue(res.success)
+            self.assertIn("4321", res.message)
+            mock_launch.assert_called_once()
+
+    def test_codex_resume_plugin_commands_and_validation(self) -> None:
+        self.assertEqual(
+            build_codex_command("exec_resume_headless", session_id="abc-123", prompt="Continue", sandbox="workspace-write"),
+            "codex exec resume --sandbox workspace-write 'abc-123' 'Continue'",
+        )
+        self.assertEqual(
+            build_codex_command("exec_resume_headless", session_id="", prompt="Continue", use_all_flag=True),
+            "codex exec resume --last --all 'Continue'",
+        )
+        self.assertEqual(
+            build_codex_command("interactive_new_terminal", session_id="abc-123", prompt=""),
+            "codex resume 'abc-123'",
+        )
+        self.assertEqual(
+            build_codex_command("type_into_selected_window", prompt="continue", only_send_prompt=True),
+            "continue",
+        )
+
+        plugin = CodexResumeAction()
+        self.assertIsNotNone(plugin.validate({"mode": "exec_resume_headless", "prompt": ""}, None))
+        self.assertIsNotNone(plugin.validate({"mode": "type_into_selected_window", "prompt": "hi"}, None))
+        win_matcher = TargetWindowMatcher(handle=1001, process_name="WindowsTerminal.exe", title_contains="PowerShell")
+        self.assertIsNone(plugin.validate({"mode": "type_into_selected_window", "prompt": "hi"}, win_matcher))
+
+    def test_action_ordering_puts_window_automation_first(self) -> None:
+        registry = ActionRegistry()
+        builtin_ids = register_builtin_actions(registry)
+        loader = PluginLoader(ROOT / "plugins", registry, window_provider=CompositeWindowProvider(MockWindowProvider()))
+        loaded, errs = loader.load_all(builtin_action_ids=builtin_ids)
+        self.assertEqual(errs, {})
+        self.assertGreaterEqual(loaded, 2)
+        ordered = [a.action_id for a in registry.list_actions()]
+        self.assertEqual(ordered[0], "send_text")
+        self.assertLess(ordered.index("plugin_codex_resume"), ordered.index("run_command"))
 
     def test_send_text_action_clipboard_and_enter(self) -> None:
         win_provider = MockWindowProvider()
@@ -168,15 +292,16 @@ class WakeFlowCoreTests(unittest.TestCase):
         self.assertTrue(res.success)
         self.assertIn("wakeflow_ok", res.output)
 
-    def test_plugin_loader_registers_custom_action_and_real_example(self) -> None:
+    def test_plugin_loader_registers_custom_action_and_real_plugins(self) -> None:
         registry = ActionRegistry()
         builtin_ids = register_builtin_actions(registry)
         composite = CompositeWindowProvider(MockWindowProvider())
         loader = PluginLoader(ROOT / "plugins", registry, window_provider=composite)
         loaded, errors = loader.load_all(builtin_action_ids=builtin_ids)
-        self.assertGreaterEqual(loaded, 1)
+        self.assertEqual(loaded, 2)
         self.assertEqual(errors, {})
         self.assertIsNotNone(registry.get("plugin_beep_notify"))
+        self.assertIsNotNone(registry.get("plugin_codex_resume"))
 
         with tempfile.TemporaryDirectory() as tmp:
             pdir = Path(tmp)
@@ -226,24 +351,20 @@ class CustomAction(TaskAction):
             )
             scheduler.add_task(task)
 
-            # Attempt 1 -> fail & schedule retry +60s
             self.assertEqual(scheduler.tick(), [task.id])
             self._wait_until_not_running(scheduler, task.id)
             t1 = scheduler.get_task(task.id)
             self.assertEqual(t1.status, TaskStatus.RETRYING)  # type: ignore[union-attr]
             self.assertEqual(t1.attempts, 1)  # type: ignore[union-attr]
 
-            # Too early -> no dispatch
             clock.advance(30)
             self.assertEqual(scheduler.tick(), [])
 
-            # Attempt 2 -> fail & retry +60s
             clock.advance(31)
             self.assertEqual(scheduler.tick(), [task.id])
             self._wait_until_not_running(scheduler, task.id)
             self.assertEqual(scheduler.get_task(task.id).status, TaskStatus.RETRYING)  # type: ignore[union-attr]
 
-            # Attempt 3 -> succeed
             clock.advance(61)
             self.assertEqual(scheduler.tick(), [task.id])
             self._wait_until_not_running(scheduler, task.id)
@@ -251,7 +372,6 @@ class CustomAction(TaskAction):
             self.assertEqual(t3.status, TaskStatus.SUCCEEDED)  # type: ignore[union-attr]
             self.assertEqual(t3.attempts, 3)  # type: ignore[union-attr]
 
-            # Verify persisted cleanly to disk
             reloaded = store.load_tasks()
             self.assertEqual(len(reloaded), 1)
             self.assertEqual(reloaded[0].status, TaskStatus.SUCCEEDED)

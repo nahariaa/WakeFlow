@@ -154,7 +154,18 @@ def parse_hotkey_combo(combo: str) -> list[int]:
 
 
 def enable_dpi_awareness() -> None:
-    """Enable per-monitor DPI awareness on Windows for crisp UI rendering."""
+    """Enable per-monitor DPI awareness (v2 when available) on Windows for crisp UI rendering."""
+    # Try Per-Monitor v2 first (Windows 10 1703+)
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))):
+                return
+    except Exception:
+        pass
     try:
         shcore = ctypes.WinDLL("shcore", use_last_error=True)
         shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
@@ -164,6 +175,30 @@ def enable_dpi_awareness() -> None:
             user32.SetProcessDPIAware()
         except Exception:
             pass
+
+
+def get_dpi_scale(hwnd: int = 0) -> float:
+    """Return active Windows display DPI scale factor (1.0=96 DPI, 1.25=120, 1.5=144, etc.)."""
+    import sys
+
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            if hwnd and hasattr(user32, "GetDpiForWindow"):
+                user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+                user32.GetDpiForWindow.restype = wintypes.UINT
+                dpi = int(user32.GetDpiForWindow(wintypes.HWND(hwnd)))
+                if dpi > 0:
+                    return max(1.0, dpi / 96.0)
+            if hasattr(user32, "GetDpiForSystem"):
+                user32.GetDpiForSystem.argtypes = []
+                user32.GetDpiForSystem.restype = wintypes.UINT
+                dpi = int(user32.GetDpiForSystem())
+                if dpi > 0:
+                    return max(1.0, dpi / 96.0)
+        except Exception:
+            pass
+    return 1.0
 
 
 def expected_input_struct_size() -> int:
@@ -198,5 +233,6 @@ __all__ = [
     "EXTENDED_VKS",
     "parse_hotkey_combo",
     "enable_dpi_awareness",
+    "get_dpi_scale",
     "expected_input_struct_size",
 ]

@@ -62,6 +62,8 @@ class Win32WindowProvider(WindowProvider):
         self._user32.GetWindowThreadProcessId.restype = wintypes.DWORD
         self._user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
         self._user32.GetWindowLongW.restype = ctypes.c_int32
+        self._user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        self._user32.GetWindowRect.restype = wintypes.BOOL
 
         self._kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self._kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -91,6 +93,12 @@ class Win32WindowProvider(WindowProvider):
             ctypes.sizeof(cloaked),
         )
         return hr == 0 and cloaked.value != 0
+
+    def _has_visible_size(self, hwnd: int) -> bool:
+        rect = wintypes.RECT()
+        if not self._user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+            return True
+        return (rect.right - rect.left) > 0 and (rect.bottom - rect.top) > 0
 
     def _get_process_info(self, pid: int) -> tuple[str, str]:
         if pid <= 0:
@@ -128,6 +136,7 @@ class Win32WindowProvider(WindowProvider):
             hwnd = int(hwnd_val or 0)
             if not hwnd:
                 return True
+            is_min = bool(self._user32.IsIconic(wintypes.HWND(hwnd)))
             if not include_hidden:
                 if not self._user32.IsWindowVisible(wintypes.HWND(hwnd)):
                     return True
@@ -135,6 +144,8 @@ class Win32WindowProvider(WindowProvider):
                     return True
                 ex_style = self._user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE)
                 if (ex_style & WS_EX_TOOLWINDOW) and not (ex_style & WS_EX_APPWINDOW):
+                    return True
+                if not is_min and not self._has_visible_size(hwnd):
                     return True
 
             title = self._get_window_title(hwnd)
@@ -149,7 +160,6 @@ class Win32WindowProvider(WindowProvider):
 
             proc_name, exe_path = self._get_process_info(pid)
             class_name = self._get_class_name(hwnd)
-            is_min = bool(self._user32.IsIconic(wintypes.HWND(hwnd)))
 
             windows.append(
                 WindowInfo(
