@@ -3,11 +3,11 @@
 A zero-dependency (Python 3 standard library + Win32 `ctypes`) Windows desktop app that:
 
 1. **Keeps your Windows system awake** using `SetThreadExecutionState` on a dedicated persistent thread (with an optional **Keep Display On** toggle).
-2. **Lists all open top-level windows** via Win32 `EnumWindows` (filtered with `DwmGetWindowAttribute` + `GetWindowRect` to hide cloaked/zero-sized background windows, showing process name, title, PID, and minimized state).
+2. **Lists all open top-level windows** via Win32 `EnumWindows` (filtered with `DwmGetWindowAttribute` + `GetWindowRect` to hide cloaked/zero-sized background windows, showing process name, title, PID, and state with right-click quick actions).
 3. **Handles High-DPI Windows displays cleanly** (Per-Monitor v2 awareness, font-metric-calculated `Treeview` `rowheight`, DPI-scaled column widths, horizontal scrollbars, dynamic text wrapping, and a draggable split pane).
-4. **Lets you pick a window & schedule tasks** (exact local time with `+1m` / `+5m` / `04:20` presets, delay from now, plus a **Test in 5s** button).
-5. **Supports both headless CLI and real interactive terminals** — avoiding `Error: stdout is not a terminal` for TUIs like `codex resume`.
-6. **Is cleanly extendable** via drop-in plugins in `plugins/` (no core or UI edits needed).
+4. **Intuitive 3-step scheduling with an interactive clock & calendar** — click the date/time text to type naturally (`4:20 am`, `tomorrow 4:15am`, `+90m`, or `2026-12-23 04:20`), click **Clock & Date** to drag an analog clock dial and calendar grid, or tap quick chips (`+1m`, `+5m`, `+15m`, `+1h`, `+2h`, `04:20 AM`).
+5. **Context-aware forms & extendable plugins** — conditional fields (`visible_when`), human-friendly labels (`choice_labels`), collapsible auto-retry presets, task details viewer, duplicate-to-editor, live filterable logs, and non-intrusive toast notifications.
+6. **Supports both headless CLI and real interactive terminals** — avoiding `Error: stdout is not a terminal` for TUIs like `codex resume`.
 
 ---
 

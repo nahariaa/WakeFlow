@@ -39,8 +39,19 @@ class ActionParam:
     required: bool = False
     description: str = ""
     choices: tuple[str, ...] = ()
+    choice_labels: dict[str, str] = field(default_factory=dict)
+    visible_when: dict[str, tuple[str, ...]] = field(default_factory=dict)
     min_value: Optional[int] = None
     max_value: Optional[int] = None
+
+    def label_for_choice(self, value: str) -> str:
+        return self.choice_labels.get(value, value)
+
+    def is_visible_for(self, current_values: dict[str, Any]) -> bool:
+        for dep_key, allowed in self.visible_when.items():
+            if str(current_values.get(dep_key, "")) not in allowed:
+                return False
+        return True
 
 
 @dataclass(frozen=True)

@@ -40,17 +40,18 @@ class RunCommandAction(TaskAction):
                 param_type=ParamType.CHOICE,
                 default="headless_captured",
                 choices=("headless_captured", "new_terminal_window"),
-                description=(
-                    "headless_captured: captures logs, supports retries, works while locked. "
-                    "new_terminal_window: opens a real interactive console (needed for TUIs like 'codex resume')."
-                ),
+                choice_labels={
+                    "headless_captured": "Run in Background (Logs + retries, works while locked)",
+                    "new_terminal_window": "Open New Terminal Window (Interactive TUIs)",
+                },
+                description="Use New Terminal Window for interactive apps like 'codex resume' or REPLs.",
             ),
             ActionParam(
                 key="working_dir",
                 label="Working directory",
                 param_type=ParamType.PATH,
                 default="",
-                description="Recommended: select your project folder. Blank uses WakeFlow's folder.",
+                description="Recommended: pick your project folder. Blank uses WakeFlow's folder.",
             ),
             ActionParam(
                 key="shell",
@@ -58,6 +59,12 @@ class RunCommandAction(TaskAction):
                 param_type=ParamType.CHOICE,
                 default=default_shell,
                 choices=("powershell", "pwsh", "cmd", "sh"),
+                choice_labels={
+                    "powershell": "Windows PowerShell",
+                    "pwsh": "PowerShell 7 (pwsh)",
+                    "cmd": "Command Prompt (cmd)",
+                    "sh": "POSIX Shell (sh)",
+                },
             ),
             ActionParam(
                 key="timeout_seconds",
@@ -66,7 +73,8 @@ class RunCommandAction(TaskAction):
                 default=0,
                 min_value=0,
                 max_value=86400,
-                description="Applies to headless_captured mode only.",
+                visible_when={"execution_mode": ("headless_captured",)},
+                description="Kills the background process if it runs longer than this.",
             ),
         ]
 

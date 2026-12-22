@@ -35,7 +35,12 @@ class SendTextAction(TaskAction):
                 param_type=ParamType.CHOICE,
                 default="clipboard_ctrl_v",
                 choices=("clipboard_ctrl_v", "clipboard_shift_insert", "unicode_sendinput"),
-                description="Clipboard paste is fastest and most reliable for long commands; Unicode avoids touching clipboard.",
+                choice_labels={
+                    "clipboard_ctrl_v": "Clipboard Paste (Ctrl+V) — Fastest",
+                    "clipboard_shift_insert": "Clipboard Paste (Shift+Insert) — Legacy consoles",
+                    "unicode_sendinput": "Simulate Typing (Unicode) — Keeps clipboard untouched",
+                },
+                description="Clipboard paste is fastest and safest for long commands.",
             ),
             ActionParam(
                 key="press_enter",
@@ -57,14 +62,17 @@ class SendTextAction(TaskAction):
                 label="Restore clipboard after paste",
                 param_type=ParamType.BOOL,
                 default=True,
+                visible_when={"method": ("clipboard_ctrl_v", "clipboard_shift_insert")},
             ),
             ActionParam(
                 key="char_delay_ms",
-                label="Per-char delay (ms, Unicode only)",
+                label="Per-char delay (ms)",
                 param_type=ParamType.INT,
                 default=0,
                 min_value=0,
                 max_value=100,
+                visible_when={"method": ("unicode_sendinput",)},
+                description="Slows down typing slightly if an app drops rapid characters.",
             ),
         ]
 

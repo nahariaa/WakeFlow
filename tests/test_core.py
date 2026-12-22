@@ -55,6 +55,13 @@ from platform_win.win32_defs import (
 )
 from platform_win.window_provider import MockWindowProvider
 from plugins.codex_resume_plugin import CodexResumeAction, build_codex_command
+from ui.datetime_picker import (
+    clock_vector_to_hour12,
+    clock_vector_to_minute,
+    format_countdown,
+    format_friendly_datetime,
+    parse_flexible_datetime,
+)
 
 
 class _FlakyAction(TaskAction):
@@ -400,6 +407,46 @@ class CustomAction(TaskAction):
             scheduler.add_task(task)
             self.assertEqual(scheduler.tick(), [])
             self.assertEqual(scheduler.get_task(task.id).status, TaskStatus.MISSED)  # type: ignore[union-attr]
+
+    def test_flexible_datetime_parser_and_formatting(self) -> None:
+        now = datetime(2026, 12, 23, 2, 10, 0)
+        self.assertEqual(parse_flexible_datetime("4:20 am", now=now), datetime(2026, 12, 23, 4, 20, 0))
+        self.assertEqual(parse_flexible_datetime("1:30 am", now=now), datetime(2026, 12, 24, 1, 30, 0))
+        self.assertEqual(parse_flexible_datetime("16:30", now=now), datetime(2026, 12, 23, 16, 30, 0))
+        self.assertEqual(parse_flexible_datetime("tomorrow 4:15pm", now=now), datetime(2026, 12, 24, 16, 15, 0))
+        self.assertEqual(parse_flexible_datetime("+90m", now=now), datetime(2026, 12, 23, 3, 40, 0))
+        self.assertEqual(parse_flexible_datetime("+1h 15m", now=now), datetime(2026, 12, 23, 3, 25, 0))
+        self.assertEqual(parse_flexible_datetime("2026-12-25 06:00:30", now=now), datetime(2026, 12, 25, 6, 0, 30))
+        with self.assertRaises(ValueError):
+            parse_flexible_datetime("not a time", now=now)
+
+        self.assertIn("04:20 AM", format_friendly_datetime(datetime(2026, 12, 23, 4, 20, 0)))
+        self.assertEqual(format_countdown(datetime(2026, 12, 23, 4, 20, 0), now=now), ("in 2h 10m", False))
+        self.assertEqual(format_countdown(datetime(2026, 12, 23, 2, 5, 0), now=now), ("5m ago", True))
+
+    def test_clock_dial_vector_math(self) -> None:
+        self.assertEqual(clock_vector_to_hour12(0, -100), 12)
+        self.assertEqual(clock_vector_to_hour12(100, 0), 3)
+        self.assertEqual(clock_vector_to_hour12(0, 100), 6)
+        self.assertEqual(clock_vector_to_hour12(-100, 0), 9)
+        self.assertEqual(clock_vector_to_minute(0, -100), 0)
+        self.assertEqual(clock_vector_to_minute(100, 0), 15)
+        self.assertEqual(clock_vector_to_minute(0, 100), 30)
+        self.assertEqual(clock_vector_to_minute(-100, 0), 45)
+
+    def test_action_param_conditional_visibility_and_labels(self) -> None:
+        param = ActionParam(
+            key="sandbox",
+            label="Sandbox",
+            param_type=ParamType.CHOICE,
+            choices=("read-only", "workspace-write"),
+            choice_labels={"read-only": "Read Only"},
+            visible_when={"mode": ("exec_resume_headless",)},
+        )
+        self.assertEqual(param.label_for_choice("read-only"), "Read Only")
+        self.assertEqual(param.label_for_choice("workspace-write"), "workspace-write")
+        self.assertTrue(param.is_visible_for({"mode": "exec_resume_headless"}))
+        self.assertFalse(param.is_visible_for({"mode": "interactive_new_terminal"}))
 
     @staticmethod
     def _wait_until_not_running(scheduler: SchedulerService, task_id: str, timeout: float = 3.0) -> None:
