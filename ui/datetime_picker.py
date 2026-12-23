@@ -714,6 +714,7 @@ class InlineDateTimePicker(tk.Frame):
         super().__init__(master, bg=PALETTE.surface)
         self.theme = theme
         self._value = initial_dt.replace(microsecond=0)
+        self._scheduled_value: Optional[datetime] = None
         self._editing = False
         self._entry: Optional[tk.Entry] = None
         self._dialog: Optional[DateTimePickerDialog] = None
@@ -805,9 +806,30 @@ class InlineDateTimePicker(tk.Frame):
             self._commit_edit()
         return self._value
 
+    def mark_scheduled(self, dt: datetime) -> None:
+        """Show confirmation right next to the picker when this time is actively scheduled."""
+        self._cancel_edit()
+        self._value = dt.replace(microsecond=0)
+        self._scheduled_value = self._value
+        self._status_lbl.configure(
+            text="✓ Scheduled! Change the time or click a preset below to prepare another schedule.",
+            fg=PALETTE.success,
+        )
+        self._render_display()
+
+    def clear_scheduled_mark(self) -> None:
+        if self._scheduled_value is not None:
+            self._scheduled_value = None
+            self._status_lbl.configure(
+                text="Click the time above to type directly (e.g. 4:20 am, tomorrow 4:15am, +90m, or 2026-12-23 04:20).",
+                fg=PALETTE.text_muted,
+            )
+            self._render_display()
+
     def set_datetime(self, dt: datetime) -> None:
         self._cancel_edit()
         self._value = dt.replace(microsecond=0)
+        self._scheduled_value = None
         self._status_lbl.configure(
             text="Click the time above to type directly (e.g. 4:20 am, tomorrow 4:15am, +90m, or 2026-12-23 04:20).",
             fg=PALETTE.text_muted,
@@ -833,7 +855,18 @@ class InlineDateTimePicker(tk.Frame):
 
     def tick_countdown(self) -> None:
         rel, is_past = format_countdown(self._value)
-        if is_past:
+        is_scheduled = self._scheduled_value is not None and self._value == self._scheduled_value
+
+        if is_scheduled:
+            if is_past:
+                self._countdown_lbl.configure(text=f"✓ Triggered ({rel})", fg=PALETTE.text_muted)
+                if not self._reset_btn.winfo_ismapped():
+                    self._reset_btn.pack(side="left", padx=(self._px(6), 0))
+            else:
+                self._countdown_lbl.configure(text=f"✓ Scheduled ({rel})", fg=PALETTE.success)
+                if self._reset_btn.winfo_ismapped():
+                    self._reset_btn.pack_forget()
+        elif is_past:
             self._countdown_lbl.configure(text=f"⚠ Past ({rel}) — not scheduled", fg=PALETTE.warning)
             if not self._reset_btn.winfo_ismapped():
                 self._reset_btn.pack(side="left", padx=(self._px(6), 0))
@@ -893,11 +926,14 @@ class InlineDateTimePicker(tk.Frame):
             self._render_display()
             return
 
+        changed = parsed != self._value
         self._value = parsed
-        self._status_lbl.configure(
-            text="Click the time above to type directly (e.g. 4:20 am, tomorrow 4:15am, +90m, or 2026-12-23 04:20).",
-            fg=PALETTE.text_muted,
-        )
+        if changed:
+            self._scheduled_value = None
+            self._status_lbl.configure(
+                text="Click the time above to type directly (e.g. 4:20 am, tomorrow 4:15am, +90m, or 2026-12-23 04:20).",
+                fg=PALETTE.text_muted,
+            )
         self._render_display()
 
     def _cancel_edit(self) -> None:

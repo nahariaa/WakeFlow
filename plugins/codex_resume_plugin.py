@@ -157,6 +157,9 @@ class CodexResumeAction(TaskAction):
             ),
         ]
 
+    def acquires_input_lock(self, task: ScheduledTask) -> bool:
+        return str(task.params.get("mode", "")) == "type_into_selected_window"
+
     def validate(self, params: dict, target_window: Optional[TargetWindowMatcher]) -> Optional[str]:
         mode = str(params.get("mode", "exec_resume_headless"))
         prompt = str(params.get("prompt", "")).strip()

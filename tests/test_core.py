@@ -515,6 +515,80 @@ class CustomAction(TaskAction):
             self.assertEqual(sched.get_task(t2.id).status, TaskStatus.CANCELLED)  # type: ignore[union-attr]
             self.assertEqual(sched.cancel_all_active(), 0)
 
+    def test_scheduler_find_duplicate_pending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonTaskStore(Path(tmp))
+            registry = ActionRegistry()
+            register_builtin_actions(registry)
+            clock = _ManualClock(datetime(2026, 12, 24, 3, 0, 0))
+            sched = SchedulerService(store, registry, MockWindowProvider(), MockInputController(), MockKeepAwakeService(), clock=clock)
+            target = TargetWindowMatcher(handle=1001, process_name="Antigravity.exe", title_contains="IPO")
+            base = ScheduledTask(
+                name="Send okay",
+                action_id="send_text",
+                scheduled_at=datetime(2026, 12, 24, 3, 2, 56).isoformat(timespec="seconds"),
+                target_window=target,
+                params={"text": "okay", "method": "clipboard_ctrl_v", "press_enter": True},
+            )
+            sched.add_task(base)
+
+            dup = ScheduledTask.from_dict(base.to_dict())
+            dup.id = "different-id"
+            self.assertIsNotNone(sched.find_duplicate_pending(dup))
+
+            diff_time = ScheduledTask.from_dict(dup.to_dict())
+            diff_time.scheduled_at = datetime(2026, 12, 24, 3, 3, 0).isoformat(timespec="seconds")
+            diff_time.next_run_at = diff_time.scheduled_at
+            self.assertIsNone(sched.find_duplicate_pending(diff_time))
+
+            diff_text = ScheduledTask.from_dict(dup.to_dict())
+            diff_text.params = {"text": "different", "method": "clipboard_ctrl_v", "press_enter": True}
+            self.assertIsNone(sched.find_duplicate_pending(diff_text))
+
+            sched.cancel_task(base.id)
+            self.assertIsNone(sched.find_duplicate_pending(dup))
+
+    def test_scheduler_serializes_desktop_input_tasks(self) -> None:
+        events: list[str] = []
+        guard = threading.Lock()
+        active_overlap = {"count": 0, "max": 0}
+
+        class _SerialWindowAction(TaskAction):
+            action_id = "test_serial_gui"
+            display_name = "Serial GUI"
+            requires_window = True
+
+            def execute(self, task: ScheduledTask, context: ExecutionContext) -> TaskExecutionResult:
+                with guard:
+                    active_overlap["count"] += 1
+                    active_overlap["max"] = max(active_overlap["max"], active_overlap["count"])
+                    events.append(f"start:{task.name}")
+                time.sleep(0.08)
+                with guard:
+                    events.append(f"end:{task.name}")
+                    active_overlap["count"] -= 1
+                return TaskExecutionResult(success=True, message="ok")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonTaskStore(Path(tmp))
+            registry = ActionRegistry()
+            registry.register(_SerialWindowAction())
+            clock = _ManualClock(datetime(2026, 12, 24, 3, 2, 56))
+            sched = SchedulerService(store, registry, MockWindowProvider(), MockInputController(), MockKeepAwakeService(), clock=clock)
+            target = TargetWindowMatcher(handle=1001, process_name="Antigravity.exe", title_contains="IPO")
+            t1 = sched.add_task(ScheduledTask(name="A", action_id="test_serial_gui", scheduled_at=clock.now.isoformat(timespec="seconds"), target_window=target))
+            t2 = sched.add_task(ScheduledTask(name="B", action_id="test_serial_gui", scheduled_at=clock.now.isoformat(timespec="seconds"), target_window=target))
+
+            dispatched = sched.tick()
+            self.assertEqual(len(dispatched), 2)
+            self._wait_until_not_running(sched, t1.id)
+            self._wait_until_not_running(sched, t2.id)
+            self.assertEqual(active_overlap["max"], 1)
+            self.assertEqual(len(events), 4)
+            # First task must finish completely before the second begins.
+            self.assertEqual(events[0].split(":")[1], events[1].split(":")[1])
+            self.assertEqual(events[2].split(":")[1], events[3].split(":")[1])
+
     @staticmethod
     def _wait_until_not_running(scheduler: SchedulerService, task_id: str, timeout: float = 3.0) -> None:
         deadline = time.monotonic() + timeout

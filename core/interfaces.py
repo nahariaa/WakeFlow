@@ -155,6 +155,10 @@ class TaskAction(ABC):
         """Return parameter definitions used for validation and dynamic GUI rendering."""
         return []
 
+    def acquires_input_lock(self, task: ScheduledTask) -> bool:
+        """Return True when this execution uses shared desktop focus/clipboard/keyboard state."""
+        return self.requires_window
+
     def validate(self, params: dict[str, Any], target_window: Optional[TargetWindowMatcher]) -> Optional[str]:
         """Return an error string if invalid, else None."""
         if self.requires_window and (target_window is None or (not target_window.handle and not target_window.process_name and not target_window.title_contains)):

@@ -46,6 +46,7 @@ class SchedulerService:
         self._poll_interval = max(0.1, float(poll_interval_seconds))
 
         self._lock = threading.RLock()
+        self._gui_input_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._cancel_flags: dict[str, threading.Event] = {}
@@ -110,6 +111,45 @@ class SchedulerService:
             for t in self._tasks:
                 if t.id == task_id:
                     return ScheduledTask.from_dict(t.to_dict())
+        return None
+
+    def find_duplicate_pending(self, candidate: ScheduledTask) -> Optional[ScheduledTask]:
+        """Return an existing active task with identical action, target, params, and scheduled second."""
+        cand_time = candidate.effective_run_time().replace(microsecond=0)
+        cand_target = (
+            (
+                candidate.target_window.handle,
+                candidate.target_window.process_name.lower(),
+                candidate.target_window.title_contains.lower(),
+            )
+            if candidate.target_window
+            else None
+        )
+        with self._lock:
+            for existing in self._tasks:
+                if not existing.enabled or existing.status not in (
+                    TaskStatus.PENDING,
+                    TaskStatus.RETRYING,
+                    TaskStatus.RUNNING,
+                ):
+                    continue
+                if existing.action_id != candidate.action_id:
+                    continue
+                if existing.params != candidate.params:
+                    continue
+                ex_target = (
+                    (
+                        existing.target_window.handle,
+                        existing.target_window.process_name.lower(),
+                        existing.target_window.title_contains.lower(),
+                    )
+                    if existing.target_window
+                    else None
+                )
+                if ex_target != cand_target:
+                    continue
+                if existing.effective_run_time().replace(microsecond=0) == cand_time:
+                    return ScheduledTask.from_dict(existing.to_dict())
         return None
 
     def add_task(self, task: ScheduledTask) -> ScheduledTask:
@@ -306,7 +346,25 @@ class SchedulerService:
                 task_copy.action_id,
             )
             try:
-                result = action.execute(task_copy, context)
+                if action.acquires_input_lock(task_copy):
+                    if not self._gui_input_lock.acquire(blocking=False):
+                        self.logger.info(
+                            "Task '%s' waiting for active desktop-input task to finish.",
+                            task_copy.name,
+                        )
+                        self._gui_input_lock.acquire()
+                    try:
+                        if cancel_evt.is_set():
+                            result = TaskExecutionResult(
+                                success=False,
+                                message="Cancelled while waiting for desktop input lock.",
+                            )
+                        else:
+                            result = action.execute(task_copy, context)
+                    finally:
+                        self._gui_input_lock.release()
+                else:
+                    result = action.execute(task_copy, context)
             except Exception as exc:
                 self.logger.exception("Unhandled error executing task '%s': %s", task_copy.name, exc)
                 result = TaskExecutionResult(success=False, message=f"Unhandled error: {exc}", retryable=False)

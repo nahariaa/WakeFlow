@@ -686,9 +686,9 @@ class WakeFlowApp:
         self.task_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
         headings = [
             ("status", "Status", 105, "center", False),
-            ("name", "Name", 180, "w", False),
+            ("name", "Name", 230, "w", False),
             ("action", "Action", 195, "w", False),
-            ("target", "Target Window", 195, "w", False),
+            ("target", "Target Window", 225, "w", False),
             ("next_run", "Scheduled Time", 160, "center", False),
             ("attempts", "Tries", 64, "center", False),
             ("message", "Last Result / Status", 340, "w", True),
@@ -1098,12 +1098,31 @@ class WakeFlowApp:
                     retry_on_pattern=retry_pattern,
                 ),
             )
+            dup = self.scheduler.find_duplicate_pending(task)
+            if dup is not None:
+                if not messagebox.askyesno(
+                    "Duplicate task already scheduled",
+                    f"An identical task ('{dup.name}') is already scheduled for "
+                    f"{format_friendly_datetime(dup.effective_run_time())}.\n\n"
+                    "Schedule a second copy anyway?",
+                    default=messagebox.NO,
+                ):
+                    self._datetime_picker.mark_scheduled(dup.effective_run_time())
+                    self._toast(
+                        f"Already scheduled: '{dup.name}' at {format_friendly_datetime(dup.effective_run_time())}.",
+                        level="info",
+                        show_tasks_link=True,
+                    )
+                    return
+
             self.scheduler.add_task(task)
         except Exception as exc:
             messagebox.showerror("Could not schedule task", str(exc))
             return
 
         self._render_tasks(self.scheduler.list_tasks())
+        if test_delay_seconds is None:
+            self._datetime_picker.mark_scheduled(run_dt)
         rel, _ = format_countdown(run_dt)
         self._toast(
             f"✓ Scheduled '{task.name}' — {format_friendly_datetime(run_dt)} ({rel})",
@@ -1245,14 +1264,29 @@ class WakeFlowApp:
         self.notebook.select(0)
         self._toast(f"Loaded '{task.name}' into editor — adjust & click Schedule Task.", level="info")
 
+    def _sync_picker_scheduled_mark(self) -> None:
+        sched_val = self._datetime_picker._scheduled_value
+        if sched_val is None:
+            return
+        still_active = any(
+            t.enabled
+            and t.status in (TaskStatus.PENDING, TaskStatus.RETRYING, TaskStatus.RUNNING)
+            and t.effective_run_time().replace(microsecond=0) == sched_val
+            for t in self.scheduler.list_tasks()
+        )
+        if not still_active:
+            self._datetime_picker.clear_scheduled_mark()
+
     def _cancel_selected_task(self) -> None:
         task_id = self._selected_task_id()
         if task_id and self.scheduler.cancel_task(task_id):
+            self._sync_picker_scheduled_mark()
             self._toast("Task cancelled.", level="info")
 
     def _delete_selected_task(self) -> None:
         task_id = self._selected_task_id()
         if task_id and self.scheduler.remove_task(task_id):
+            self._sync_picker_scheduled_mark()
             self._toast("Task deleted.", level="info")
 
     def _show_task_details(self, _event=None) -> None:
@@ -1275,6 +1309,7 @@ class WakeFlowApp:
 
     def _stop_all_tasks(self) -> None:
         count = self.scheduler.cancel_all_active()
+        self._sync_picker_scheduled_mark()
         if count:
             self._toast(f"Stopped {count} active task(s).", level="warning")
         else:
