@@ -212,9 +212,11 @@ class WakeFlowApp:
         )
         self._awake_badge.pack(side="left")
 
-        # Next task countdown pill
+        # Next task countdown pill + quick Stop button
+        next_wrap = tk.Frame(header, bg=c.surface)
+        next_wrap.grid(row=0, column=3, sticky="e", padx=(self._px(10), self._px(10)))
         self._next_pill = tk.Label(
-            header,
+            next_wrap,
             textvariable=self._next_run_var,
             font=self.theme.font_chip,
             bg=c.surface_muted,
@@ -222,7 +224,23 @@ class WakeFlowApp:
             padx=self._px(10),
             pady=self._px(4),
         )
-        self._next_pill.grid(row=0, column=3, sticky="e", padx=(self._px(10), self._px(10)))
+        self._next_pill.pack(side="left")
+        self._stop_all_hdr_btn = tk.Button(
+            next_wrap,
+            text="■ Stop",
+            font=self.theme.font_chip,
+            bg=c.danger_soft,
+            fg=c.danger,
+            activebackground="#fee2e2",
+            activeforeground=c.danger,
+            relief="solid",
+            bd=1,
+            padx=self._px(8),
+            pady=self._px(2),
+            cursor="hand2",
+            command=self._stop_all_tasks,
+        )
+        # Shown automatically when a task is pending, retrying, or running.
 
         # Header right actions
         right_hdr = tk.Frame(header, bg=c.surface)
@@ -713,6 +731,7 @@ class WakeFlowApp:
         )
         ttk.Button(act_bar, text="Details", command=self._show_task_details).pack(side="left", padx=(0, self._px(6)))
         ttk.Button(act_bar, text="Cancel", command=self._cancel_selected_task).pack(side="left", padx=(0, self._px(6)))
+        ttk.Button(act_bar, text="■ Stop All", command=self._stop_all_tasks).pack(side="left", padx=(0, self._px(6)))
         ttk.Button(act_bar, text="Delete", command=self._delete_selected_task).pack(side="left")
         ttk.Label(act_bar, text="Double-click any row for full details & output.", foreground=c.text_muted).pack(
             side="right"
@@ -765,6 +784,7 @@ class WakeFlowApp:
         self._log_text.tag_configure("ERROR", foreground=c.danger)
         self._log_text.tag_configure("WARNING", foreground=c.warning)
         self._log_text.tag_configure("INFO", foreground=c.text_secondary)
+        self._log_text.tag_configure("MUTED", foreground=c.text_muted)
 
         yscroll = ttk.Scrollbar(log_wrap, orient="vertical", command=self._log_text.yview)
         xscroll = ttk.Scrollbar(log_wrap, orient="horizontal", command=self._log_text.xview)
@@ -778,6 +798,9 @@ class WakeFlowApp:
         ttk.Label(foot, text=f"Log file: {self.log_dir / 'wakeflow.log'}", foreground=c.text_muted).pack(side="left")
         ttk.Button(foot, text="Open Logs Folder", command=self._open_logs_folder).pack(side="right")
         ttk.Button(foot, text="Clear View", command=self.mem_log.clear).pack(side="right", padx=(0, self._px(6)))
+        ttk.Button(foot, text="↻ Reload from Disk", command=self._reload_logs_from_disk).pack(
+            side="right", padx=(0, self._px(6))
+        )
         ttk.Button(foot, text="Copy All", command=self._copy_logs).pack(side="right", padx=(0, self._px(6)))
 
     def _on_form_configure(self, canvas: tk.Canvas) -> None:
@@ -1041,6 +1064,16 @@ class WakeFlowApp:
                 run_dt = datetime.now() + timedelta(seconds=test_delay_seconds)
             else:
                 run_dt = self._datetime_picker.get_datetime()
+                now = datetime.now()
+                if run_dt <= now:
+                    rel, _ = format_countdown(run_dt, now=now)
+                    if not messagebox.askyesno(
+                        "Selected time is in the past",
+                        f"{format_friendly_datetime(run_dt)} was {rel}.\n\n"
+                        "Click YES to run it in 5 seconds instead, or NO to pick a future time.",
+                    ):
+                        return
+                    run_dt = now + timedelta(seconds=5)
 
             matcher = None
             if self._selected_window is not None and (action.requires_window or action.target_hint):
@@ -1240,6 +1273,18 @@ class WakeFlowApp:
             on_run_now=lambda tid: self.scheduler.run_now(tid, delay_seconds=0),
         )
 
+    def _stop_all_tasks(self) -> None:
+        count = self.scheduler.cancel_all_active()
+        if count:
+            self._toast(f"Stopped {count} active task(s).", level="warning")
+        else:
+            self._toast("No active tasks to stop.", level="info")
+
+    def _reload_logs_from_disk(self) -> None:
+        count = self.mem_log.load_from_file()
+        self._refresh_logs(force=True)
+        self._toast(f"Loaded {count} line(s) from wakeflow.log.", level="info")
+
     def _set_log_level(self, level: str) -> None:
         self._log_level_var.set(level)
         for k, btn in self._log_level_btns.items():
@@ -1257,13 +1302,32 @@ class WakeFlowApp:
 
         self._log_text.configure(state="normal")
         self._log_text.delete("1.0", "end")
+
+        shown = 0
+        current_level = "INFO"
         for line in records:
-            if level != "ALL" and f"[{level}]" not in line:
+            if "[ERROR]" in line:
+                current_level = "ERROR"
+            elif "[WARNING]" in line:
+                current_level = "WARNING"
+            elif "[INFO]" in line:
+                current_level = "INFO"
+
+            if level != "ALL" and current_level != level:
                 continue
             if query and query not in line.lower():
                 continue
-            tag = "ERROR" if "[ERROR]" in line else ("WARNING" if "[WARNING]" in line else "INFO")
-            self._log_text.insert("end", line + "\n", tag)
+            self._log_text.insert("end", line + "\n", current_level)
+            shown += 1
+
+        if shown == 0:
+            msg = (
+                "No log entries match your current filter (level / search).\n"
+                if records
+                else "No logs recorded yet. Click '↻ Reload from Disk' to check wakeflow.log.\n"
+            )
+            self._log_text.insert("end", msg, "MUTED")
+
         if self._log_autoscroll_var.get():
             self._log_text.see("end")
         self._log_text.configure(state="disabled")
@@ -1292,16 +1356,26 @@ class WakeFlowApp:
             self._render_tasks(latest)
 
         upcoming = self.scheduler.next_upcoming_task()
-        if upcoming is None:
+        has_running = any(t.status == TaskStatus.RUNNING for t in self._tasks_cache)
+        if upcoming is None and not has_running:
             self._next_run_var.set("No upcoming task")
             self._next_pill.configure(bg=PALETTE.surface_muted, fg=PALETTE.text_muted)
-        else:
+            if self._stop_all_hdr_btn.winfo_ismapped():
+                self._stop_all_hdr_btn.pack_forget()
+        elif upcoming is not None:
             task, delta = upcoming
             secs = max(0, int(delta.total_seconds()))
             h, rem = divmod(secs, 3600)
             m, s = divmod(rem, 60)
             self._next_run_var.set(f"◷ {task.name} in {h:02d}:{m:02d}:{s:02d}")
             self._next_pill.configure(bg=PALETTE.primary_soft, fg=PALETTE.primary)
+            if not self._stop_all_hdr_btn.winfo_ismapped():
+                self._stop_all_hdr_btn.pack(side="left", padx=(self._px(6), 0))
+        else:
+            self._next_run_var.set("● Task running…")
+            self._next_pill.configure(bg=PALETTE.info_soft, fg=PALETTE.info)
+            if not self._stop_all_hdr_btn.winfo_ismapped():
+                self._stop_all_hdr_btn.pack(side="left", padx=(self._px(6), 0))
 
         import time as _time
 

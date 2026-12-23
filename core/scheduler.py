@@ -162,6 +162,26 @@ class SchedulerService:
         self._notify()
         return True
 
+    def cancel_all_active(self) -> int:
+        """Cancel every pending, retrying, or running task."""
+        count = 0
+        with self._lock:
+            for t in self._tasks:
+                if t.status in (TaskStatus.PENDING, TaskStatus.RETRYING, TaskStatus.RUNNING):
+                    t.enabled = False
+                    t.status = TaskStatus.CANCELLED
+                    t.last_message = "Stopped by user."
+                    evt = self._cancel_flags.get(t.id)
+                    if evt:
+                        evt.set()
+                    count += 1
+                    self.logger.info("Stopped active task '%s' (%s).", t.name, t.id)
+            if count:
+                self._persist_locked()
+        if count:
+            self._notify()
+        return count
+
     def run_now(self, task_id: str, delay_seconds: int = 0) -> bool:
         """Trigger a task immediately (or after a short countdown) for quick verification."""
         with self._lock:

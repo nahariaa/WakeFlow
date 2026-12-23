@@ -1,4 +1,4 @@
-"""Win32 focus verification, Unicode SendInput, Clipboard paste, and hotkey sender (+ dev mock)."""
+"""Win32 focus verification, UIPI check, scan-code SendInput, paced hotkeys, and safe clipboard paste."""
 
 from __future__ import annotations
 
@@ -19,11 +19,19 @@ from platform_win.win32_defs import (
     KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE,
+    MAPVK_VK_TO_VSC,
+    PROCESS_QUERY_LIMITED_INFORMATION,
     SW_RESTORE,
+    TOKEN_ELEVATION_CLASS,
+    TOKEN_QUERY,
     VK_CODES,
     expected_input_struct_size,
     parse_hotkey_combo,
 )
+
+
+class _TOKEN_ELEVATION(ctypes.Structure):
+    _fields_ = [("TokenIsElevated", wintypes.DWORD)]
 
 
 class Win32InputController(InputController):
@@ -38,6 +46,24 @@ class Win32InputController(InputController):
 
         self._user32 = ctypes.WinDLL("user32", use_last_error=True)
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            self._advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+            self._advapi32.OpenProcessToken.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.HANDLE),
+            ]
+            self._advapi32.OpenProcessToken.restype = wintypes.BOOL
+            self._advapi32.GetTokenInformation.argtypes = [
+                wintypes.HANDLE,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            self._advapi32.GetTokenInformation.restype = wintypes.BOOL
+        except Exception:
+            self._advapi32 = None
 
         # Window / focus functions
         self._user32.IsWindow.argtypes = [wintypes.HWND]
@@ -60,6 +86,8 @@ class Win32InputController(InputController):
         self._user32.OpenInputDesktop.restype = ctypes.c_void_p
         self._user32.CloseDesktop.argtypes = [ctypes.c_void_p]
         self._user32.CloseDesktop.restype = wintypes.BOOL
+        self._user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+        self._user32.MapVirtualKeyW.restype = wintypes.UINT
         self._user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
         self._user32.SendInput.restype = wintypes.UINT
 
@@ -77,6 +105,12 @@ class Win32InputController(InputController):
 
         self._kernel32.GetCurrentThreadId.argtypes = []
         self._kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        self._kernel32.GetCurrentProcess.argtypes = []
+        self._kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        self._kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        self._kernel32.OpenProcess.restype = wintypes.HANDLE
+        self._kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._kernel32.CloseHandle.restype = wintypes.BOOL
         self._kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
         self._kernel32.GlobalAlloc.restype = ctypes.c_void_p
         self._kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
@@ -96,6 +130,52 @@ class Win32InputController(InputController):
         self._user32.CloseDesktop(hdesk)
         return False
 
+    def _is_process_handle_elevated(self, proc_handle) -> bool | None:
+        if self._advapi32 is None or not proc_handle:
+            return None
+        token = wintypes.HANDLE()
+        if not self._advapi32.OpenProcessToken(proc_handle, TOKEN_QUERY, ctypes.byref(token)):
+            return None
+        try:
+            elev = _TOKEN_ELEVATION()
+            needed = wintypes.DWORD(0)
+            ok = self._advapi32.GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                ctypes.byref(elev),
+                ctypes.sizeof(elev),
+                ctypes.byref(needed),
+            )
+            if not ok:
+                return None
+            return bool(elev.TokenIsElevated)
+        finally:
+            self._kernel32.CloseHandle(token)
+
+    def is_target_elevated_blocked(self, handle: int) -> bool:
+        """Detect UIPI block: target runs as Administrator while WakeFlow does not."""
+        if self._advapi32 is None or not handle:
+            return False
+        self_elev = self._is_process_handle_elevated(self._kernel32.GetCurrentProcess())
+        if self_elev is True:
+            return False
+
+        pid_dword = wintypes.DWORD(0)
+        self._user32.GetWindowThreadProcessId(wintypes.HWND(handle), ctypes.byref(pid_dword))
+        pid = int(pid_dword.value)
+        if pid <= 0:
+            return False
+
+        proc = self._kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not proc:
+            # If we can't even open the process for limited query, avoid false positives
+            return False
+        try:
+            target_elev = self._is_process_handle_elevated(proc)
+            return bool(target_elev is True and self_elev is False)
+        finally:
+            self._kernel32.CloseHandle(proc)
+
     def focus_window(self, handle: int, timeout_seconds: float = 3.0) -> bool:
         hwnd = wintypes.HWND(handle)
         if not self._user32.IsWindow(hwnd):
@@ -107,7 +187,7 @@ class Win32InputController(InputController):
         while time.monotonic() < deadline:
             if self._user32.IsIconic(hwnd):
                 self._user32.ShowWindow(hwnd, SW_RESTORE)
-                time.sleep(0.15)
+                time.sleep(0.2)
 
             fg_hwnd = self._user32.GetForegroundWindow()
             if int(fg_hwnd or 0) == handle:
@@ -131,7 +211,7 @@ class Win32InputController(InputController):
                 if attached_fg:
                     self._user32.AttachThreadInput(cur_tid, fg_tid, False)
 
-            time.sleep(0.15)
+            time.sleep(0.18)
             if self.get_foreground_window() == handle:
                 return True
 
@@ -152,7 +232,8 @@ class Win32InputController(InputController):
             flags |= KEYEVENTF_EXTENDEDKEY
         if key_up:
             flags |= KEYEVENTF_KEYUP
-        return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0))
+        scan = int(self._user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)) & 0xFFFF
+        return INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0))
 
     def _unicode_event(self, code_unit: int, key_up: bool = False) -> INPUT:
         flags = KEYEVENTF_UNICODE | (KEYEVENTF_KEYUP if key_up else 0)
@@ -163,7 +244,9 @@ class Win32InputController(InputController):
         for ch in normalized:
             if ch == "\n":
                 vk_enter = VK_CODES["enter"]
-                self._send_inputs([self._vk_event(vk_enter, False), self._vk_event(vk_enter, True)])
+                self._send_inputs([self._vk_event(vk_enter, False)])
+                time.sleep(0.025)
+                self._send_inputs([self._vk_event(vk_enter, True)])
             else:
                 # UTF-16LE handles surrogate pairs for emoji and non-BMP characters cleanly.
                 raw = ch.encode("utf-16-le")
@@ -176,7 +259,7 @@ class Win32InputController(InputController):
             if delay_ms > 0:
                 time.sleep(delay_ms / 1000.0)
 
-    def _open_clipboard_retry(self, retries: int = 10) -> None:
+    def _open_clipboard_retry(self, retries: int = 12) -> None:
         for _ in range(retries):
             if self._user32.OpenClipboard(None):
                 return
@@ -200,7 +283,9 @@ class Win32InputController(InputController):
             self._user32.CloseClipboard()
 
     def _write_clipboard_text(self, text: str) -> None:
-        data = (text + "\0").encode("utf-16-le")
+        # Windows clipboard convention uses CRLF newlines.
+        crlf = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\r\n")
+        data = (crlf + "\0").encode("utf-16-le")
         self._open_clipboard_retry()
         try:
             self._user32.EmptyClipboard()
@@ -226,32 +311,41 @@ class Win32InputController(InputController):
         if restore_clipboard:
             try:
                 previous = self._read_clipboard_text()
-            except Exception:
+            except Exception as exc:
+                self.logger.warning("Could not snapshot existing clipboard text: %s", exc)
                 previous = None
 
         self._write_clipboard_text(text)
-        time.sleep(0.05)
+        # Allow Windows Terminal / XAML apps time to observe the clipboard update before Ctrl+V.
+        time.sleep(0.10)
         self.send_hotkey(shortcut)
-        time.sleep(0.15)
+        # Crucial for async apps (Windows Terminal, Electron, Chrome): wait before restoring clipboard!
+        time.sleep(0.60)
 
         if restore_clipboard and previous is not None:
             try:
                 self._write_clipboard_text(previous)
-            except Exception:
-                self.logger.warning("Could not restore previous clipboard text after paste.")
+                self.logger.info("Restored previous clipboard text (%d char(s)).", len(previous))
+            except Exception as exc:
+                self.logger.warning("Could not restore previous clipboard text after paste: %s", exc)
 
     def send_hotkey(self, combo: str) -> None:
         vks = parse_hotkey_combo(combo)
-        events = [self._vk_event(vk, key_up=False) for vk in vks]
-        events.extend(self._vk_event(vk, key_up=True) for vk in reversed(vks))
-        self._send_inputs(events)
+        # Pace individual key-down / hold / key-up events so XAML/ConPTY apps don't drop modifier combos.
+        for vk in vks:
+            self._send_inputs([self._vk_event(vk, key_up=False)])
+            time.sleep(0.04)
+        for vk in reversed(vks):
+            self._send_inputs([self._vk_event(vk, key_up=True)])
+            time.sleep(0.03)
 
 
 class MockInputController(InputController):
     """Records input operations in memory for tests and non-Windows dev runs."""
 
-    def __init__(self, locked: bool = False) -> None:
+    def __init__(self, locked: bool = False, elevated_blocked: bool = False) -> None:
         self.locked = locked
+        self.elevated_blocked = elevated_blocked
         self.foreground = 0
         self.events: list[tuple[str, object]] = []
 
@@ -267,6 +361,9 @@ class MockInputController(InputController):
 
     def is_workstation_locked(self) -> bool:
         return self.locked
+
+    def is_target_elevated_blocked(self, handle: int) -> bool:
+        return self.elevated_blocked
 
     def send_unicode_text(self, text: str, delay_ms: int = 0) -> None:
         self.events.append(("unicode", text))

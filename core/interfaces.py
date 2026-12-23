@@ -109,6 +109,10 @@ class InputController(ABC):
     def is_workstation_locked(self) -> bool:
         """Return True if the interactive desktop is locked (best-effort)."""
 
+    def is_target_elevated_blocked(self, handle: int) -> bool:
+        """Return True if target window runs elevated while WakeFlow does not (UIPI blocks SendInput)."""
+        return False
+
     @abstractmethod
     def send_unicode_text(self, text: str, delay_ms: int = 0) -> None:
         """Type Unicode text using OS keyboard injection."""

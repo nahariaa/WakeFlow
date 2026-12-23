@@ -448,6 +448,73 @@ class CustomAction(TaskAction):
         self.assertTrue(param.is_visible_for({"mode": "exec_resume_headless"}))
         self.assertFalse(param.is_visible_for({"mode": "interactive_new_terminal"}))
 
+    def test_logging_preloads_existing_log_file(self) -> None:
+        from core.logging_setup import configure_logging
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_dir.mkdir(parents=True)
+            log_file = log_dir / "wakeflow.log"
+            log_file.write_text(
+                "2026-12-23 09:30:55 [INFO] wakeflow.scheduler: Task 'Old Task' succeeded.\n"
+                "2026-12-23 09:31:00 [ERROR] wakeflow.scheduler: Sample error line.\n",
+                encoding="utf-8",
+            )
+            _logger, mem = configure_logging(log_dir)
+            _ver, records = mem.snapshot()
+            self.assertEqual(len(records), 2)
+            self.assertIn("Old Task", records[0])
+            mem.clear()
+            self.assertEqual(mem.snapshot()[1], [])
+            self.assertEqual(mem.load_from_file(), 2)
+
+    def test_send_text_blocks_uipi_elevated_window(self) -> None:
+        win_provider = MockWindowProvider()
+        input_ctrl = MockInputController(locked=False, elevated_blocked=True)
+        ctx = ExecutionContext(win_provider, input_ctrl, MockKeepAwakeService(), logger=self._null_logger())
+        action = SendTextAction()
+        task = ScheduledTask(
+            name="Elevated Target",
+            action_id="send_text",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            target_window=TargetWindowMatcher.from_window(win_provider.list_windows()[0]),
+            params={"text": "codex resume", "focus_delay_ms": 0},
+        )
+        res = action.execute(task, ctx)
+        self.assertFalse(res.success)
+        self.assertFalse(res.retryable)
+        self.assertIn("Administrator", res.message)
+        self.assertEqual(input_ctrl.events, [])
+
+    def test_scheduler_cancel_all_active(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonTaskStore(Path(tmp))
+            registry = ActionRegistry()
+            register_builtin_actions(registry)
+            clock = _ManualClock(datetime(2026, 12, 23, 18, 0, 0))
+            sched = SchedulerService(store, registry, MockWindowProvider(), MockInputController(), MockKeepAwakeService(), clock=clock)
+
+            t1 = sched.add_task(
+                ScheduledTask(
+                    name="Pending 1",
+                    action_id="run_command",
+                    scheduled_at=(clock.now + timedelta(minutes=10)).isoformat(timespec="seconds"),
+                    params={"command": "echo 1", "shell": "sh"},
+                )
+            )
+            t2 = sched.add_task(
+                ScheduledTask(
+                    name="Pending 2",
+                    action_id="run_command",
+                    scheduled_at=(clock.now + timedelta(minutes=20)).isoformat(timespec="seconds"),
+                    params={"command": "echo 2", "shell": "sh"},
+                )
+            )
+            self.assertEqual(sched.cancel_all_active(), 2)
+            self.assertEqual(sched.get_task(t1.id).status, TaskStatus.CANCELLED)  # type: ignore[union-attr]
+            self.assertEqual(sched.get_task(t2.id).status, TaskStatus.CANCELLED)  # type: ignore[union-attr]
+            self.assertEqual(sched.cancel_all_active(), 0)
+
     @staticmethod
     def _wait_until_not_running(scheduler: SchedulerService, task_id: str, timeout: float = 3.0) -> None:
         deadline = time.monotonic() + timeout

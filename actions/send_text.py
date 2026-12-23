@@ -12,8 +12,9 @@ class SendTextAction(TaskAction):
     action_id = "send_text"
     display_name = "Type Text into Window (+ Enter)"
     description = (
-        "Restores and focuses the selected window, verifies focus matches, "
-        "types or pastes your text, and optionally presses Enter."
+        "Restores and focuses the selected window, checks elevation/focus, "
+        "types or pastes your text, and optionally presses Enter. "
+        "(Win32 cannot confirm text receipt inside the target app; verify once with 'Test in 5s'.)"
     )
     requires_window = True
     category = "Window Automation"
@@ -99,12 +100,38 @@ class SendTextAction(TaskAction):
                 retryable=True,
             )
 
+        context.logger.info(
+            "Resolved target: HWND=0x%X, PID=%d, process=%s, title=%r, minimized=%s",
+            win.handle,
+            win.process_id,
+            win.process_name,
+            win.title,
+            win.is_minimized,
+        )
+
+        if context.input_controller.is_target_elevated_blocked(win.handle):
+            return TaskExecutionResult(
+                success=False,
+                message=(
+                    f"Target window '{win.title}' is running as Administrator while WakeFlow is not. "
+                    "Windows UIPI silently blocks simulated typing into elevated windows. "
+                    "Run WakeFlow as Administrator, or use '[Codex CLI] Resume Codex Session' in background mode."
+                ),
+                retryable=False,
+            )
+
         if not context.input_controller.focus_window(win.handle, timeout_seconds=5.0):
+            fg = context.input_controller.get_foreground_window()
+            context.logger.warning(
+                "Focus failed for HWND=0x%X (current foreground=0x%X).", win.handle, fg
+            )
             return TaskExecutionResult(
                 success=False,
                 message=f"Could not verify foreground focus on '{win.title}'. Aborted so nothing is typed into the wrong window.",
                 retryable=True,
             )
+
+        context.logger.info("Foreground focus verified on HWND=0x%X.", win.handle)
 
         focus_delay = max(0, int(task.params.get("focus_delay_ms", 350)))
         if focus_delay > 0:
@@ -114,7 +141,11 @@ class SendTextAction(TaskAction):
             return TaskExecutionResult(success=False, message="Cancelled before sending input.")
 
         # Re-verify foreground handle right before sending keys.
-        if context.input_controller.get_foreground_window() != win.handle:
+        fg_now = context.input_controller.get_foreground_window()
+        if fg_now != win.handle:
+            context.logger.warning(
+                "Focus drifted from HWND=0x%X to HWND=0x%X before typing.", win.handle, fg_now
+            )
             return TaskExecutionResult(
                 success=False,
                 message=f"Focus drifted away from '{win.title}' before typing; aborted safely.",
@@ -126,6 +157,18 @@ class SendTextAction(TaskAction):
         char_delay = max(0, int(task.params.get("char_delay_ms", 0)))
         press_enter = bool(task.params.get("press_enter", True))
 
+        preview = text.replace("\r", " ").replace("\n", " ")
+        if len(preview) > 80:
+            preview = preview[:77] + "..."
+        context.logger.info(
+            "Dispatching %d char(s) via %s (press_enter=%s, restore_clipboard=%s): %r",
+            len(text),
+            method,
+            press_enter,
+            restore_clipboard,
+            preview,
+        )
+
         if method == "clipboard_ctrl_v":
             context.input_controller.paste_text(text, shortcut="ctrl+v", restore_clipboard=restore_clipboard)
         elif method == "clipboard_shift_insert":
@@ -134,10 +177,27 @@ class SendTextAction(TaskAction):
             context.input_controller.send_unicode_text(text, delay_ms=char_delay)
 
         if press_enter:
-            time.sleep(0.1)
-            context.input_controller.send_hotkey("enter")
+            # Give async terminals (Windows Terminal / ConPTY / Codex CLI) time to commit pasted text.
+            time.sleep(0.30)
+            fg_before_enter = context.input_controller.get_foreground_window()
+            if fg_before_enter == win.handle:
+                context.input_controller.send_hotkey("enter")
+                context.logger.info("Sent Enter key to HWND=0x%X.", win.handle)
+            else:
+                context.logger.warning(
+                    "Skipped Enter key because focus moved from 0x%X to 0x%X.", win.handle, fg_before_enter
+                )
+                return TaskExecutionResult(
+                    success=False,
+                    message=f"Dispatched text to '{win.title}', but focus drifted before pressing Enter.",
+                    retryable=False,
+                )
 
         return TaskExecutionResult(
             success=True,
-            message=f"Sent {len(text)} char(s) to '{win.title}'" + (" and pressed Enter." if press_enter else "."),
+            message=(
+                f"Dispatched {len(text)} char(s) ({method}) to '{win.title}'"
+                + (" + Enter" if press_enter else "")
+                + " — check target window to confirm."
+            ),
         )

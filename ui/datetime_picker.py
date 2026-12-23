@@ -758,8 +758,16 @@ class InlineDateTimePicker(tk.Frame):
 
         ttk.Button(row, text="◷  Clock & Date", command=self.open_dialog).pack(side="left", padx=(self._px(8), 0))
 
-        self._countdown_lbl = tk.Label(row, text="", font=theme.font_bold, bg=c.surface, fg=c.success)
+        self._countdown_lbl = tk.Label(row, text="", font=theme.font_bold, bg=c.surface, fg=c.text_secondary)
         self._countdown_lbl.pack(side="left", padx=(self._px(10), 0))
+
+        self._reset_btn = ttk.Button(
+            row,
+            text="Reset +5m",
+            style="Ghost.TButton",
+            command=lambda: self.set_relative(minutes=5),
+        )
+        # Packed automatically only when draft time is in the past.
 
         # Inline feedback line (parse errors or friendly typing hint)
         self._status_lbl = tk.Label(
@@ -826,9 +834,13 @@ class InlineDateTimePicker(tk.Frame):
     def tick_countdown(self) -> None:
         rel, is_past = format_countdown(self._value)
         if is_past:
-            self._countdown_lbl.configure(text=f"⚠ {rel}", fg=PALETTE.warning)
+            self._countdown_lbl.configure(text=f"⚠ Past ({rel}) — not scheduled", fg=PALETTE.warning)
+            if not self._reset_btn.winfo_ismapped():
+                self._reset_btn.pack(side="left", padx=(self._px(6), 0))
         else:
-            self._countdown_lbl.configure(text=f"Runs {rel}", fg=PALETTE.success)
+            self._countdown_lbl.configure(text=f"Draft: {rel} (not scheduled yet)", fg=PALETTE.text_secondary)
+            if self._reset_btn.winfo_ismapped():
+                self._reset_btn.pack_forget()
 
     def _render_display(self) -> None:
         self._display_lbl.configure(text=format_friendly_datetime(self._value))

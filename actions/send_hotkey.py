@@ -76,6 +76,24 @@ class SendHotkeyAction(TaskAction):
                 retryable=True,
             )
 
+        context.logger.info(
+            "Resolved target: HWND=0x%X, PID=%d, process=%s, title=%r",
+            win.handle,
+            win.process_id,
+            win.process_name,
+            win.title,
+        )
+
+        if context.input_controller.is_target_elevated_blocked(win.handle):
+            return TaskExecutionResult(
+                success=False,
+                message=(
+                    f"Target window '{win.title}' is running as Administrator while WakeFlow is not. "
+                    "Windows UIPI silently blocks simulated keys into elevated windows."
+                ),
+                retryable=False,
+            )
+
         if not context.input_controller.focus_window(win.handle, timeout_seconds=5.0):
             return TaskExecutionResult(
                 success=False,
@@ -91,7 +109,11 @@ class SendHotkeyAction(TaskAction):
             if context.is_cancelled():
                 return TaskExecutionResult(success=False, message="Cancelled mid-sequence.")
             context.input_controller.send_hotkey(combo)
+            context.logger.info("Sent hotkey '%s' (%d/%d) to HWND=0x%X.", combo, idx + 1, repeat, win.handle)
             if idx + 1 < repeat:
-                time.sleep(0.1)
+                time.sleep(0.15)
 
-        return TaskExecutionResult(success=True, message=f"Sent '{combo}' x{repeat} to '{win.title}'.")
+        return TaskExecutionResult(
+            success=True,
+            message=f"Dispatched '{combo}' x{repeat} to '{win.title}' — check target window to confirm.",
+        )
