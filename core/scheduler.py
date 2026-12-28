@@ -390,6 +390,8 @@ class SchedulerService:
             if task is None:
                 return
 
+            task.last_output = (result.output or "")[-4000:]
+
             if was_cancelled:
                 task.status = TaskStatus.CANCELLED
                 task.enabled = False

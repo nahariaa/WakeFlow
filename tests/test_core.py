@@ -40,6 +40,8 @@ from core.process_utils import (
     is_tty_required_error,
     launch_in_new_terminal,
     ps_single_quote,
+    strip_ansi,
+    summarize_error_output,
 )
 from core.registry import ActionRegistry, CompositeWindowProvider
 from core.scheduler import SchedulerService
@@ -213,7 +215,7 @@ class WakeFlowCoreTests(unittest.TestCase):
     def test_codex_resume_plugin_commands_and_validation(self) -> None:
         self.assertEqual(
             build_codex_command("exec_resume_headless", session_id="abc-123", prompt="Continue", sandbox="workspace-write"),
-            "codex exec resume --sandbox workspace-write 'abc-123' 'Continue'",
+            "codex exec --sandbox workspace-write resume 'abc-123' 'Continue'",
         )
         self.assertEqual(
             build_codex_command("exec_resume_headless", session_id="", prompt="Continue", use_all_flag=True),
@@ -233,6 +235,77 @@ class WakeFlowCoreTests(unittest.TestCase):
         self.assertIsNotNone(plugin.validate({"mode": "type_into_selected_window", "prompt": "hi"}, None))
         win_matcher = TargetWindowMatcher(handle=1001, process_name="WindowsTerminal.exe", title_contains="PowerShell")
         self.assertIsNone(plugin.validate({"mode": "type_into_selected_window", "prompt": "hi"}, win_matcher))
+
+    def test_error_summary_and_codex_failure_details(self) -> None:
+        self.assertEqual(strip_ansi("\x1b[31mError:\x1b[0m Boom"), "Error: Boom")
+        raw = "Starting...\n\x1b[31mError: Not inside a trusted directory\x1b[0m\nSome trailing info"
+        self.assertEqual(summarize_error_output(raw), "Error: Not inside a trusted directory")
+        self.assertEqual(summarize_error_output("   \n  "), "")
+
+        import logging
+
+        logger = logging.getLogger("wakeflow.test.codex_err")
+        records: list[tuple[int, str]] = []
+
+        class _Cap(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append((record.levelno, record.getMessage()))
+
+        logger.handlers.clear()
+        logger.addHandler(_Cap())
+        logger.setLevel(logging.INFO)
+        ctx = ExecutionContext(MockWindowProvider(), MockInputController(), MockKeepAwakeService(), logger=logger)
+        plugin = CodexResumeAction()
+        task = ScheduledTask(
+            name="Codex fail",
+            action_id="plugin_codex_resume",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            params={"mode": "exec_resume_headless", "prompt": "Continue"},
+        )
+        with patch("plugins.codex_resume_plugin.run_captured_command", return_value=(1, raw, False)):
+            res = plugin.execute(task, ctx)
+            self.assertFalse(res.success)
+            self.assertIn("Not inside a trusted directory", res.message)
+            self.assertIn("Not inside a trusted directory", res.output)
+            self.assertTrue(any(lvl == logging.ERROR for lvl, _ in records))
+
+        with patch("plugins.codex_resume_plugin.run_captured_command", return_value=(1, "", False)):
+            res_empty = plugin.execute(task, ctx)
+            self.assertIn("no stdout/stderr output captured", res_empty.message)
+
+    def test_scheduler_persists_last_output(self) -> None:
+        class _FailWithOutput(TaskAction):
+            action_id = "test_fail_out"
+            display_name = "Fail With Output"
+
+            def execute(self, task: ScheduledTask, context: ExecutionContext) -> TaskExecutionResult:
+                return TaskExecutionResult(
+                    success=False,
+                    message="Codex exited with code 1: usage limit reached",
+                    output="ERROR: usage limit reached. Try again at 4:15 AM.",
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = JsonTaskStore(Path(tmp))
+            registry = ActionRegistry()
+            registry.register(_FailWithOutput())
+            clock = _ManualClock(datetime(2026, 12, 29, 2, 41, 0))
+            sched = SchedulerService(
+                store=store,
+                action_registry=registry,
+                window_provider=MockWindowProvider(),
+                input_controller=MockInputController(),
+                keep_awake=MockKeepAwakeService(),
+                clock=clock,
+            )
+            t = sched.add_task(ScheduledTask(name="FailOut", action_id="test_fail_out", scheduled_at=clock.now.isoformat(timespec="seconds")))
+            sched.tick()
+            self._wait_until_not_running(sched, t.id)
+            reloaded = store.load_tasks()
+            self.assertEqual(reloaded[0].last_output, "ERROR: usage limit reached. Try again at 4:15 AM.")
+            # Legacy tasks without last_output still load cleanly.
+            legacy = ScheduledTask.from_dict({"name": "Legacy", "action_id": "test_fail_out", "scheduled_at": clock.now.isoformat(timespec="seconds")})
+            self.assertEqual(legacy.last_output, "")
 
     def test_action_ordering_puts_window_automation_first(self) -> None:
         registry = ActionRegistry()

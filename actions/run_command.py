@@ -7,7 +7,12 @@ import sys
 
 from core.interfaces import ExecutionContext, TaskAction
 from core.models import ActionParam, ParamType, ScheduledTask, TaskExecutionResult
-from core.process_utils import is_tty_required_error, launch_in_new_terminal, run_captured_command
+from core.process_utils import (
+    is_tty_required_error,
+    launch_in_new_terminal,
+    run_captured_command,
+    summarize_error_output,
+)
 
 
 class RunCommandAction(TaskAction):
@@ -122,22 +127,32 @@ class RunCommandAction(TaskAction):
             return TaskExecutionResult(success=False, message=f"Shell executable not found: {exc}")
 
         if timed_out:
+            if tail.strip():
+                context.logger.warning("Command output before timeout:\n%s", tail.strip())
+            summary = summarize_error_output(tail)
+            msg = f"Command timed out after {timeout_val}s."
+            if summary:
+                msg += f" Last output: {summary}"
             return TaskExecutionResult(
                 success=False,
-                message=f"Command timed out after {timeout_val}s.",
+                message=msg,
                 output=tail,
                 retryable=True,
             )
 
-        if tail.strip():
-            context.logger.info("Command output:\n%s", tail.strip())
-
         if returncode == 0:
+            if tail.strip():
+                context.logger.info("Command output:\n%s", tail.strip())
             return TaskExecutionResult(
                 success=True,
                 message="Command exited with code 0.",
                 output=tail,
             )
+
+        if tail.strip():
+            context.logger.error("Command output (exit %s):\n%s", returncode, tail.strip())
+        else:
+            context.logger.error("Command exited with code %s and produced no stdout/stderr output.", returncode)
 
         if is_tty_required_error(tail):
             return TaskExecutionResult(
@@ -151,9 +166,15 @@ class RunCommandAction(TaskAction):
                 retryable=False,
             )
 
+        summary = summarize_error_output(tail)
+        message = (
+            f"Command exited with code {returncode}: {summary}"
+            if summary
+            else f"Command exited with code {returncode} (no stdout/stderr output captured)."
+        )
         return TaskExecutionResult(
             success=False,
-            message=f"Command exited with code {returncode}.",
+            message=message,
             output=tail,
             retryable=False,  # Retries controlled by RetryPolicy.retry_on_pattern
         )

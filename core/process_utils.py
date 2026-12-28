@@ -3,9 +3,38 @@
 from __future__ import annotations
 
 import base64
+import re
 import subprocess
 import sys
 from typing import Optional
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_ERROR_LINE_RE = re.compile(
+    r"error|usage limit|rate limit|429|401|403|unauthorized|forbidden|not inside a trusted|"
+    r"not found|invalid|unexpected argument|unknown|failed|exception|denied|timed out",
+    re.IGNORECASE,
+)
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI color/control escape sequences from CLI output."""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def summarize_error_output(output: str, max_len: int = 180) -> str:
+    """Extract the most informative error line from CLI output for table/log summaries."""
+    cleaned = strip_ansi(output or "")
+    lines = [" ".join(ln.split()) for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    chosen = lines[-1]
+    for line in reversed(lines):
+        if _ERROR_LINE_RE.search(line):
+            chosen = line
+            break
+    if len(chosen) > max_len:
+        return chosen[: max_len - 3] + "..."
+    return chosen
 
 
 def ps_single_quote(value: str) -> str:
@@ -100,6 +129,7 @@ def run_captured_command(
     proc = subprocess.Popen(
         argv,
         cwd=cwd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -110,12 +140,12 @@ def run_captured_command(
 
     try:
         stdout, _ = proc.communicate(timeout=timeout)
-        combined = stdout or ""
+        combined = strip_ansi(stdout or "")
         return proc.returncode, combined[-4000:], False
     except subprocess.TimeoutExpired:
         proc.kill()
         stdout, _ = proc.communicate()
-        combined = stdout or ""
+        combined = strip_ansi(stdout or "")
         return None, combined[-4000:], True
 
 

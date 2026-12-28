@@ -9,7 +9,13 @@ from typing import Optional
 from actions.send_text import SendTextAction
 from core.interfaces import ExecutionContext, TaskAction
 from core.models import ActionParam, ParamType, ScheduledTask, TargetWindowMatcher, TaskExecutionResult
-from core.process_utils import is_tty_required_error, launch_in_new_terminal, ps_single_quote, run_captured_command
+from core.process_utils import (
+    is_tty_required_error,
+    launch_in_new_terminal,
+    ps_single_quote,
+    run_captured_command,
+    summarize_error_output,
+)
 
 
 def build_codex_command(
@@ -28,9 +34,11 @@ def build_codex_command(
         return msg or "continue"
 
     if mode == "exec_resume_headless":
-        parts = ["codex", "exec", "resume"]
+        parts = ["codex", "exec"]
+        # Per Codex CLI docs, --sandbox belongs before the `resume` subcommand.
         if sandbox and sandbox != "inherit_saved":
             parts.extend(["--sandbox", sandbox])
+        parts.append("resume")
         if sid:
             parts.append(ps_single_quote(sid))
         else:
@@ -234,18 +242,28 @@ class CodexResumeAction(TaskAction):
             return TaskExecutionResult(success=False, message=f"Could not launch shell: {exc}")
 
         if timed_out:
+            summary = summarize_error_output(tail)
+            if tail.strip():
+                context.logger.warning("Codex output before timeout:\n%s", tail.strip())
+            msg = f"Codex exec timed out after {timeout_val}s."
+            if summary:
+                msg += f" Last output: {summary}"
             return TaskExecutionResult(
                 success=False,
-                message=f"Codex exec timed out after {timeout_val}s.",
+                message=msg,
                 output=tail,
                 retryable=True,
             )
 
-        if tail.strip():
-            context.logger.info("Codex output:\n%s", tail.strip())
-
         if returncode == 0:
+            if tail.strip():
+                context.logger.info("Codex output:\n%s", tail.strip())
             return TaskExecutionResult(success=True, message="Codex exec completed (exit 0).", output=tail)
+
+        if tail.strip():
+            context.logger.error("Codex output (exit %s):\n%s", returncode, tail.strip())
+        else:
+            context.logger.error("Codex exited with code %s and produced no stdout/stderr output.", returncode)
 
         if is_tty_required_error(tail):
             return TaskExecutionResult(
@@ -258,9 +276,15 @@ class CodexResumeAction(TaskAction):
                 retryable=False,
             )
 
+        summary = summarize_error_output(tail)
+        message = (
+            f"Codex exited with code {returncode}: {summary}"
+            if summary
+            else f"Codex exited with code {returncode} (no stdout/stderr output captured)."
+        )
         return TaskExecutionResult(
             success=False,
-            message=f"Codex exited with code {returncode}.",
+            message=message,
             output=tail,
             retryable=False,
         )

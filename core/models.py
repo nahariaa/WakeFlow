@@ -175,6 +175,7 @@ class ScheduledTask:
     attempts: int = 0
     next_run_at: str = ""
     last_message: str = ""
+    last_output: str = ""
     last_run_at: str = ""
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
@@ -201,6 +202,7 @@ class ScheduledTask:
             "status": self.status.value,
             "attempts": self.attempts,
             "last_message": self.last_message,
+            "last_output": self.last_output,
             "last_run_at": self.last_run_at,
             "created_at": self.created_at,
         }
@@ -228,6 +230,7 @@ class ScheduledTask:
             status=status,
             attempts=int(data.get("attempts", 0)),
             last_message=str(data.get("last_message", "")),
+            last_output=str(data.get("last_output", "")),
             last_run_at=str(data.get("last_run_at", "")),
             created_at=str(
                 data.get("created_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")

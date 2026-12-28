@@ -124,7 +124,11 @@ class TaskDetailsDialog(tk.Toplevel):
         )
         scroll = ttk.Scrollbar(msg_frame, orient="vertical", command=detail_text.yview)
         detail_text.configure(yscrollcommand=scroll.set)
-        full_text = (task.last_message or "(no message yet)") + "\n\n--- Parameters ---\n" + json.dumps(task.params, indent=2)
+        parts = [task.last_message or "(no message yet)"]
+        if task.last_output.strip():
+            parts.append("--- Command Output ---\n" + task.last_output.strip())
+        parts.append("--- Parameters ---\n" + json.dumps(task.params, indent=2))
+        full_text = "\n\n".join(parts)
         detail_text.insert("1.0", full_text)
         detail_text.configure(state="disabled")
         detail_text.pack(side="left", fill="both", expand=True)
