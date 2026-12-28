@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import re
 from typing import Any, Callable, Optional
 import logging
 
@@ -14,6 +15,12 @@ from core.models import (
     TaskExecutionResult,
     WindowInfo,
 )
+
+_STATUS_PREFIX_RE = re.compile(r"^[●•✳*⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏\s]+")
+
+
+def _normalize_window_title(text: str) -> str:
+    return _STATUS_PREFIX_RE.sub("", text).strip().lower()
 
 
 class KeepAwakeService(ABC):
@@ -63,7 +70,7 @@ class WindowProvider(ABC):
             return None
 
         target_proc = matcher.process_name.lower().strip()
-        target_title = matcher.title_contains.lower().strip()
+        target_title = _normalize_window_title(matcher.title_contains)
         target_class = matcher.class_name.lower().strip()
 
         scored: list[tuple[int, WindowInfo]] = []
@@ -75,11 +82,11 @@ class WindowProvider(ABC):
             if target_class and win.class_name.lower() == target_class:
                 score += 2
             if target_title:
-                win_title = win.title.lower()
+                win_title = _normalize_window_title(win.title)
                 if win_title == target_title:
                     score += 6
                     title_matched = True
-                elif target_title in win_title or win_title in target_title:
+                elif target_title in win_title:
                     score += 3
                     title_matched = True
                 if not title_matched:
@@ -91,6 +98,10 @@ class WindowProvider(ABC):
         if not scored:
             return None
         scored.sort(key=lambda pair: pair[0], reverse=True)
+        top_score = scored[0][0]
+        if sum(1 for score, _ in scored if score == top_score) > 1:
+            # Refuse to guess when multiple open windows tie equally (e.g., two identical titles).
+            return None
         return scored[0][1]
 
 
@@ -155,9 +166,27 @@ class TaskAction(ABC):
         """Return parameter definitions used for validation and dynamic GUI rendering."""
         return []
 
+    def uses_target_window(self, params: dict[str, Any]) -> bool:
+        """Return True if the selected STEP 1 window will actually be used for these params."""
+        return self.requires_window
+
+    def has_window_mode(self) -> bool:
+        """Return True if this action targets a STEP 1 window in at least one mode."""
+        return self.requires_window or bool(self.target_hint)
+
+    def get_target_hint(self, params: dict[str, Any]) -> str:
+        """Return guidance explaining how the STEP 1 window applies to these params."""
+        return self.target_hint
+
+    def describe_target(self, task: ScheduledTask) -> str:
+        """Return a truthful concise target label for task tables and details."""
+        if task.target_window is not None and self.uses_target_window(task.params):
+            return f"{task.target_window.process_name}: {task.target_window.title_contains}"
+        return "(none)"
+
     def acquires_input_lock(self, task: ScheduledTask) -> bool:
         """Return True when this execution uses shared desktop focus/clipboard/keyboard state."""
-        return self.requires_window
+        return self.uses_target_window(task.params)
 
     def validate(self, params: dict[str, Any], target_window: Optional[TargetWindowMatcher]) -> Optional[str]:
         """Return an error string if invalid, else None."""

@@ -156,6 +156,37 @@ class WakeFlowCoreTests(unittest.TestCase):
         strict_matcher = TargetWindowMatcher(handle=9999, process_name="WindowsTerminal.exe", allow_fallback_match=False)
         self.assertIsNone(provider.resolve(strict_matcher))
 
+        # Shorter generic title ('Codex') must never steal a closed specific window ('Codex 2'),
+        # leading status glyphs must normalize cleanly, and identical ties must return None.
+        multi_codex = MockWindowProvider(
+            [
+                WindowInfo(handle=3001, title="Codex", process_id=100, process_name="WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS"),
+                WindowInfo(handle=3002, title="● Codex 1", process_id=101, process_name="WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS"),
+            ]
+        )
+        self.assertIsNone(
+            multi_codex.resolve(
+                TargetWindowMatcher(handle=9999, process_name="WindowsTerminal.exe", title_contains="Codex 2", class_name="CASCADIA_HOSTING_WINDOW_CLASS")
+            )
+        )
+        matched_glyph = multi_codex.resolve(
+            TargetWindowMatcher(handle=9999, process_name="WindowsTerminal.exe", title_contains="Codex 1", class_name="CASCADIA_HOSTING_WINDOW_CLASS")
+        )
+        self.assertIsNotNone(matched_glyph)
+        self.assertEqual(matched_glyph.handle, 3002)  # type: ignore[union-attr]
+
+        tied_provider = MockWindowProvider(
+            [
+                WindowInfo(handle=4001, title="Windows PowerShell", process_id=200, process_name="WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS"),
+                WindowInfo(handle=4002, title="Windows PowerShell", process_id=201, process_name="WindowsTerminal.exe", class_name="CASCADIA_HOSTING_WINDOW_CLASS"),
+            ]
+        )
+        self.assertIsNone(
+            tied_provider.resolve(
+                TargetWindowMatcher(handle=9999, process_name="WindowsTerminal.exe", title_contains="Windows PowerShell", class_name="CASCADIA_HOSTING_WINDOW_CLASS")
+            )
+        )
+
     def test_process_utils_encoding_and_tty_detection(self) -> None:
         self.assertEqual(ps_single_quote("D:\\O'Brien\\app"), "'D:\\O''Brien\\app'")
         script = build_powershell_script("codex resume --last 'Continue $now'", working_dir="D:\\My Projects\\App's")
@@ -232,9 +263,62 @@ class WakeFlowCoreTests(unittest.TestCase):
 
         plugin = CodexResumeAction()
         self.assertIsNotNone(plugin.validate({"mode": "exec_resume_headless", "prompt": ""}, None))
+        # Reject blank session_id + blank working_dir in headless/new-terminal modes (even if a window is passed).
+        win_matcher = TargetWindowMatcher(handle=1001, process_name="WindowsTerminal.exe", title_contains="Codex 1")
+        err_headless = plugin.validate({"mode": "exec_resume_headless", "prompt": "Continue"}, win_matcher)
+        self.assertIsNotNone(err_headless)
+        self.assertIn("wrong Codex session", err_headless)  # type: ignore[arg-type]
+        self.assertIsNotNone(plugin.validate({"mode": "exec_resume_headless", "prompt": "Continue", "use_all_flag": True}, None))
+        self.assertIsNotNone(plugin.validate({"mode": "interactive_new_terminal", "prompt": ""}, win_matcher))
+        # Accept when Session ID OR an existing Project folder is specified.
+        self.assertIsNone(plugin.validate({"mode": "exec_resume_headless", "prompt": "Continue", "session_id": "abc-123"}, None))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(plugin.validate({"mode": "exec_resume_headless", "prompt": "Continue", "working_dir": tmp}, None))
+            self.assertIsNone(plugin.validate({"mode": "interactive_new_terminal", "prompt": "", "working_dir": tmp}, None))
+
         self.assertIsNotNone(plugin.validate({"mode": "type_into_selected_window", "prompt": "hi"}, None))
-        win_matcher = TargetWindowMatcher(handle=1001, process_name="WindowsTerminal.exe", title_contains="PowerShell")
         self.assertIsNone(plugin.validate({"mode": "type_into_selected_window", "prompt": "hi"}, win_matcher))
+
+        # Dynamic target-window hooks and honest target descriptions.
+        self.assertFalse(plugin.uses_target_window({"mode": "exec_resume_headless"}))
+        self.assertFalse(plugin.uses_target_window({"mode": "interactive_new_terminal"}))
+        self.assertTrue(plugin.uses_target_window({"mode": "type_into_selected_window"}))
+        self.assertTrue(plugin.has_window_mode())
+        self.assertIn("Does NOT send", plugin.get_target_hint({"mode": "exec_resume_headless"}))
+        self.assertIn("exact selected window", plugin.get_target_hint({"mode": "type_into_selected_window"}))
+
+        legacy_headless = ScheduledTask(
+            name="Legacy Headless",
+            action_id="plugin_codex_resume",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            target_window=win_matcher,
+            params={"mode": "exec_resume_headless", "prompt": "Continue"},
+        )
+        self.assertEqual(plugin.describe_target(legacy_headless), "Headless: --last (default folder)")
+        self.assertFalse(plugin.acquires_input_lock(legacy_headless))
+        sid_task = ScheduledTask(
+            name="SID Headless",
+            action_id="plugin_codex_resume",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            params={"mode": "exec_resume_headless", "session_id": "01a2be7e-343e-7a23", "prompt": "Continue"},
+        )
+        self.assertEqual(plugin.describe_target(sid_task), "Headless: session 01a2be7e-343…")
+        dir_task = ScheduledTask(
+            name="Dir Terminal",
+            action_id="plugin_codex_resume",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            params={"mode": "interactive_new_terminal", "working_dir": "D:\\Projects\\MyApp"},
+        )
+        self.assertEqual(plugin.describe_target(dir_task), "New terminal: --last in MyApp")
+        win_task = ScheduledTask(
+            name="Typed",
+            action_id="plugin_codex_resume",
+            scheduled_at=datetime.now().isoformat(timespec="seconds"),
+            target_window=win_matcher,
+            params={"mode": "type_into_selected_window", "prompt": "Continue"},
+        )
+        self.assertEqual(plugin.describe_target(win_task), "WindowsTerminal.exe: Codex 1")
+        self.assertTrue(plugin.acquires_input_lock(win_task))
 
     def test_error_summary_and_codex_failure_details(self) -> None:
         self.assertEqual(strip_ansi("\x1b[31mError:\x1b[0m Boom"), "Error: Boom")

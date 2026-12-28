@@ -546,7 +546,7 @@ class WakeFlowApp:
         divider = tk.Frame(step2, bg=c.border, height=1)
         divider.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(self._px(4), self._px(6)))
 
-        self._param_form = ActionParamForm(step2, theme=self.theme)
+        self._param_form = ActionParamForm(step2, theme=self.theme, on_change=lambda _vals: self._on_params_changed())
         self._param_form.grid(row=5, column=0, columnspan=2, sticky="ew")
 
         # Card B: STEP 3 — Interactive Date & Clock Picker
@@ -887,7 +887,8 @@ class WakeFlowApp:
         action = self._current_action()
         if action is None:
             return
-        if action.requires_window and self._selected_window is not None:
+        params = self._param_form.current_values()
+        if action.uses_target_window(params) and self._selected_window is not None:
             short = self._selected_window.title
             if len(short) > 28:
                 short = short[:27] + "…"
@@ -899,6 +900,10 @@ class WakeFlowApp:
             self._task_name_var.set(suggestion)
         finally:
             self._suppress_name_trace = False
+
+    def _on_params_changed(self) -> None:
+        self._update_target_label()
+        self._suggest_task_name()
 
     def _apply_keep_awake(self) -> None:
         c = PALETTE
@@ -951,23 +956,36 @@ class WakeFlowApp:
     def _update_target_label(self) -> None:
         c = PALETTE
         action = self._current_action()
-        if action is not None and not action.requires_window:
-            if action.target_hint:
-                if self._selected_window is not None:
-                    self._target_label_var.set(f"{self._selected_window.display_label}  ({action.target_hint})")
-                    self._target_lbl.configure(fg=c.primary, bg=c.primary_soft)
-                else:
-                    self._target_label_var.set(action.target_hint)
-                    self._target_lbl.configure(fg=c.text_secondary, bg=c.surface_alt)
-            else:
-                self._target_label_var.set("(Not used — runs as its own process/window, not in the selected window)")
-                self._target_lbl.configure(fg=c.warning, bg=c.warning_soft)
-        elif self._selected_window is not None:
-            self._target_label_var.set(self._selected_window.display_label)
-            self._target_lbl.configure(fg=c.primary, bg=c.primary_soft)
-        else:
+        params = self._param_form.current_values()
+        if action is None:
             self._target_label_var.set("← Click a window in STEP 1 to select it")
             self._target_lbl.configure(fg=c.warning, bg=c.warning_soft)
+            return
+
+        hint = action.get_target_hint(params)
+        if action.uses_target_window(params):
+            if self._selected_window is not None:
+                text = f"{self._selected_window.display_label}  ({hint})" if hint else self._selected_window.display_label
+                self._target_label_var.set(text)
+                self._target_lbl.configure(fg=c.primary, bg=c.primary_soft)
+            else:
+                self._target_label_var.set("← Click a window in STEP 1 to select it")
+                self._target_lbl.configure(fg=c.warning, bg=c.warning_soft)
+            return
+
+        if action.has_window_mode():
+            if self._selected_window is not None:
+                self._target_label_var.set(f"⚠ IGNORED ('{self._selected_window.display_label}' will NOT be used). {hint}")
+                self._target_lbl.configure(fg=c.warning, bg=c.warning_soft)
+            else:
+                self._target_label_var.set(hint)
+                self._target_lbl.configure(fg=c.text_secondary, bg=c.surface_alt)
+        else:
+            self._target_label_var.set("(Not used — runs as its own process/window, not in the selected window)")
+            if self._selected_window is not None:
+                self._target_lbl.configure(fg=c.warning, bg=c.warning_soft)
+            else:
+                self._target_lbl.configure(fg=c.text_secondary, bg=c.surface_alt)
 
     def refresh_windows(self) -> None:
         self._windows_cache = self.window_provider.list_windows(include_hidden=self._include_hidden_var.get())
@@ -1075,8 +1093,9 @@ class WakeFlowApp:
                         return
                     run_dt = now + timedelta(seconds=5)
 
+            uses_window = action.uses_target_window(params)
             matcher = None
-            if self._selected_window is not None and (action.requires_window or action.target_hint):
+            if self._selected_window is not None and uses_window:
                 matcher = TargetWindowMatcher(
                     handle=self._selected_window.handle,
                     process_name=self._selected_window.process_name,
@@ -1085,6 +1104,22 @@ class WakeFlowApp:
                     provider=self._selected_window.provider,
                     allow_fallback_match=self._fallback_match_var.get(),
                 )
+
+            validation_error = action.validate(params, matcher)
+            if validation_error:
+                messagebox.showerror("Could not schedule task", validation_error)
+                return
+
+            if not uses_window and action.has_window_mode() and self._selected_window is not None:
+                hint = action.get_target_hint(params)
+                if not messagebox.askyesno(
+                    "Selected window will be ignored",
+                    f"You selected:\n{self._selected_window.display_label}\n\n"
+                    f"But the current mode will NOT send anything to that window.\n{hint}\n\n"
+                    "Schedule anyway WITHOUT targeting that window?",
+                    default=messagebox.NO,
+                ):
+                    return
 
             task = ScheduledTask(
                 name=self._task_name_var.get().strip() or action.display_name,
@@ -1170,11 +1205,12 @@ class WakeFlowApp:
 
             action = self.action_registry.get(task.action_id)
             action_label = action.display_name if action else task.action_id
-            target_label = (
-                f"{task.target_window.process_name}: {task.target_window.title_contains}"
-                if task.target_window
-                else "(none)"
-            )
+            if action is not None:
+                target_label = action.describe_target(task)
+            elif task.target_window:
+                target_label = f"{task.target_window.process_name}: {task.target_window.title_contains}"
+            else:
+                target_label = "(none)"
             if query and query not in f"{task.name} {action_label} {target_label} {task.last_message}".lower():
                 continue
 
@@ -1298,6 +1334,15 @@ class WakeFlowApp:
             return
         action = self.action_registry.get(task.action_id)
         action_label = action.display_name if action else task.action_id
+        target_summary = (
+            action.describe_target(task)
+            if action is not None
+            else (
+                f"{task.target_window.process_name} — {task.target_window.title_contains}"
+                if task.target_window
+                else "(None — headless/independent)"
+            )
+        )
         TaskDetailsDialog(
             self.root,
             task=task,
@@ -1305,6 +1350,7 @@ class WakeFlowApp:
             theme=self.theme,
             on_duplicate=self._load_task_into_editor,
             on_run_now=lambda tid: self.scheduler.run_now(tid, delay_seconds=0),
+            target_summary=target_summary,
         )
 
     def _stop_all_tasks(self) -> None:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import tkinter as tk
 from tkinter import ttk
-from typing import Callable
+from typing import Callable, Optional
 
 from core.models import ScheduledTask, TaskStatus
 from ui.datetime_picker import format_friendly_datetime
@@ -37,6 +37,7 @@ class TaskDetailsDialog(tk.Toplevel):
         theme: Theme,
         on_duplicate: Callable[[ScheduledTask], None],
         on_run_now: Callable[[str], None],
+        target_summary: Optional[str] = None,
     ) -> None:
         super().__init__(parent)
         self.theme = theme
@@ -86,11 +87,12 @@ class TaskDetailsDialog(tk.Toplevel):
         except Exception:
             sched_str = task.next_run_at
 
-        target_str = (
-            f"{task.target_window.process_name} — {task.target_window.title_contains}"
-            if task.target_window
-            else "(None — headless/independent)"
-        )
+        if target_summary is not None:
+            target_str = target_summary
+        elif task.target_window:
+            target_str = f"{task.target_window.process_name} — {task.target_window.title_contains}"
+        else:
+            target_str = "(None — headless/independent)"
         rows = [
             ("Action", action_label),
             ("Next / Scheduled", sched_str),

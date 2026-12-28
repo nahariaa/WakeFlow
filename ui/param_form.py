@@ -175,6 +175,10 @@ class ActionParamForm(ttk.Frame):
         finally:
             self._suppress_notify = False
 
+    def current_values(self) -> dict[str, Any]:
+        """Return best-effort current form values without raising on partial user input."""
+        return self._safe_current_values()
+
     def _safe_current_values(self) -> dict[str, Any]:
         values: dict[str, Any] = {}
         for param in self._params:

@@ -71,7 +71,7 @@ class CodexResumeAction(TaskAction):
         "'type_into_selected_window' (types into your already-open PowerShell/Codex window)."
     )
     requires_window = False
-    target_hint = "Optional — only used when Mode is 'type_into_selected_window'"
+    target_hint = "Only used when 'How to resume' is 'Type Into Selected Open Window'"
     category = "Codex CLI"
     sort_order = 1
 
@@ -102,7 +102,7 @@ class CodexResumeAction(TaskAction):
                 label="Session ID (blank = latest)",
                 param_type=ParamType.STRING,
                 default="",
-                description="Copy from /status inside Codex. Blank resumes the newest session (--last).",
+                description="Recommended with multiple Codexes — copy from /status inside the exact Codex you want.",
             ),
             ActionParam(
                 key="prompt",
@@ -117,7 +117,7 @@ class CodexResumeAction(TaskAction):
                 param_type=ParamType.PATH,
                 default="",
                 visible_when={"mode": ("exec_resume_headless", "interactive_new_terminal")},
-                description="Recommended: select the folder where your Codex session started.",
+                description="Required if Session ID is blank — folder where that Codex session started.",
             ),
             ActionParam(
                 key="sandbox",
@@ -139,7 +139,7 @@ class CodexResumeAction(TaskAction):
                 label="Search all folders if using latest (--all)",
                 param_type=ParamType.BOOL,
                 default=False,
-                description="Helpful if you aren't sure which folder the session started in.",
+                description="Leave unchecked when running multiple Codexes to avoid hitting a different project.",
             ),
             ActionParam(
                 key="input_method",
@@ -165,11 +165,39 @@ class CodexResumeAction(TaskAction):
             ),
         ]
 
+    def uses_target_window(self, params: dict) -> bool:
+        return str(params.get("mode", "exec_resume_headless")) == "type_into_selected_window"
+
+    def get_target_hint(self, params: dict) -> str:
+        if self.uses_target_window(params):
+            return "Will type into this exact selected window"
+        return (
+            "Does NOT send to your selected window — uses Session ID / Project folder instead. "
+            "Switch 'How to resume' to 'Type Into Selected Open Window' to target a window."
+        )
+
+    def describe_target(self, task: ScheduledTask) -> str:
+        mode = str(task.params.get("mode", "exec_resume_headless"))
+        if mode == "type_into_selected_window" and task.target_window is not None:
+            return f"{task.target_window.process_name}: {task.target_window.title_contains}"
+        prefix = "New terminal" if mode == "interactive_new_terminal" else "Headless"
+        sid = str(task.params.get("session_id", "")).strip()
+        cwd = str(task.params.get("working_dir", "")).strip()
+        if sid:
+            short_sid = f"{sid[:12]}…" if len(sid) > 12 else sid
+            return f"{prefix}: session {short_sid}"
+        if cwd:
+            cleaned = cwd.rstrip("/\\")
+            folder = cleaned.replace("\\", "/").rsplit("/", 1)[-1] or cwd
+            return f"{prefix}: --last in {folder}"
+        return f"{prefix}: --last (default folder)"
+
     def acquires_input_lock(self, task: ScheduledTask) -> bool:
-        return str(task.params.get("mode", "")) == "type_into_selected_window"
+        return self.uses_target_window(task.params)
 
     def validate(self, params: dict, target_window: Optional[TargetWindowMatcher]) -> Optional[str]:
         mode = str(params.get("mode", "exec_resume_headless"))
+        session_id = str(params.get("session_id", "")).strip()
         prompt = str(params.get("prompt", "")).strip()
         cwd = str(params.get("working_dir", "")).strip()
 
@@ -178,8 +206,15 @@ class CodexResumeAction(TaskAction):
         if mode == "type_into_selected_window":
             if target_window is None or (not target_window.handle and not target_window.process_name and not target_window.title_contains):
                 return "Select your PowerShell / Windows Terminal window on the left for type_into_selected_window mode."
-        if cwd and mode != "type_into_selected_window" and not os.path.isdir(cwd):
-            return f"Project folder does not exist: {cwd}"
+        else:
+            if not session_id and not cwd:
+                return (
+                    "To avoid resuming the wrong Codex session when multiple Codexes are open, "
+                    "either switch 'How to resume' to 'Type Into Selected Open Window', "
+                    "paste the exact Session ID from /status, or select the Project folder."
+                )
+            if cwd and not os.path.isdir(cwd):
+                return f"Project folder does not exist: {cwd}"
         return None
 
     def execute(self, task: ScheduledTask, context: ExecutionContext) -> TaskExecutionResult:
